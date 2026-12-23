@@ -1,0 +1,515 @@
+"""
+خزنة — the download service.
+
+One job at a time: the front end posts a t.me link, this service resolves it with Mo's
+Telegram session, downloads the media to a temp file, uploads it to his Saved Messages,
+deletes the temp file, and reports what happened. Nothing runs between presses.
+
+Endpoints
+  GET  /                 state page
+  GET  /setup            one-time login page (410 once a session is stored)
+  POST /setup/start      {api_id, api_hash, phone}          -> sends the Telegram code
+  POST /setup/code       {token, code}                      -> done, or asks for 2FA
+  POST /setup/password   {token, password}                  -> done
+  POST /jobs             {url}   (Bearer APP_TOKEN)         -> {job_id}
+  GET  /jobs/{id}                                           -> state, phase, pct, bytes
+  GET  /health
+
+The session lives outside this box (Upstash REST or a private GitHub file), because the
+free host wipes its filesystem on every sleep, restart and deploy.
+"""
+import asyncio
+import base64
+import os
+import re
+import tempfile
+import time
+import uuid
+
+import requests
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+
+try:
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.tl.types import PeerChannel
+    from telethon.errors import (
+        SessionPasswordNeededError,
+        PhoneCodeInvalidError,
+        PhoneCodeExpiredError,
+        PasswordHashInvalidError,
+        FloodWaitError,
+    )
+    TELETHON = True
+except Exception:  # pragma: no cover - lets the box boot even if deps are missing
+    TELETHON = False
+
+APP_TOKEN = os.environ.get("APP_TOKEN", "")
+MAX_BYTES = 2 * 1024 ** 3          # Telegram refuses bigger from a normal account
+JOB_TIMEOUT = 15 * 60
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+
+app = FastAPI(title="khazna")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ---------------------------------------------------------------- state store
+class Store:
+    """One key of durable state, on whichever backend is configured."""
+
+    def __init__(self):
+        self.redis_url = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+        self.redis_tok = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+        self.gh_tok = os.environ.get("GH_TOKEN", "")
+        self.gh_repo = os.environ.get("GH_STATE_REPO", "")
+        self.gh_path = os.environ.get("GH_STATE_PATH", "session.enc")
+        self.key = os.environ.get("STATE_KEY", "")
+
+    def backend(self):
+        if self.redis_url and self.redis_tok:
+            return "upstash"
+        if self.gh_tok and self.gh_repo:
+            return "github"
+        return "none"
+
+    # -- encryption (Fernet when a key is configured)
+    def _enc(self, value):
+        if not self.key:
+            return "plain:" + value
+        from cryptography.fernet import Fernet
+        k = base64.urlsafe_b64encode(self.key.encode()[:32].ljust(32, b"0"))
+        return "fernet:" + Fernet(k).encrypt(value.encode()).decode()
+
+    def _dec(self, blob):
+        if blob.startswith("plain:"):
+            return blob[6:]
+        if blob.startswith("fernet:"):
+            from cryptography.fernet import Fernet
+            k = base64.urlsafe_b64encode(self.key.encode()[:32].ljust(32, b"0"))
+            return Fernet(k).decrypt(blob[7:].encode()).decode()
+        return blob
+
+    def get(self, key="session"):
+        try:
+            if self.backend() == "upstash":
+                r = requests.get(
+                    f"{self.redis_url}/get/{key}",
+                    headers={"Authorization": f"Bearer {self.redis_tok}"},
+                    timeout=10,
+                )
+                if r.status_code != 200:
+                    return None
+                raw = (r.json() or {}).get("result")
+                if not raw:
+                    return None
+                return self._dec(raw)
+            if self.backend() == "github":
+                r = requests.get(
+                    f"https://api.github.com/repos/{self.gh_repo}/contents/{self.gh_path}",
+                    headers={"Authorization": f"Bearer {self.gh_tok}",
+                             "Accept": "application/vnd.github+json"},
+                    timeout=10,
+                )
+                if r.status_code == 404:
+                    return None
+                r.raise_for_status()
+                body = r.json()
+                blob = base64.b64decode(body["content"]).decode()
+                return self._dec(blob)
+        except Exception:
+            return None
+        return None
+
+    def set(self, value, key="session"):
+        blob = self._enc(value)
+        if self.backend() == "upstash":
+            r = requests.post(
+                f"{self.redis_url}/set/{key}",
+                headers={"Authorization": f"Bearer {self.redis_tok}"},
+                data=blob.encode(),
+                timeout=10,
+            )
+            r.raise_for_status()
+            return True
+        if self.backend() == "github":
+            url = f"https://api.github.com/repos/{self.gh_repo}/contents/{self.gh_path}"
+            hdr = {"Authorization": f"Bearer {self.gh_tok}",
+                   "Accept": "application/vnd.github+json"}
+            sha = None
+            r = requests.get(url, headers=hdr, timeout=10)
+            if r.status_code == 200:
+                sha = r.json().get("sha")
+            payload = {"message": "update session", "content": base64.b64encode(blob.encode()).decode()}
+            if sha:
+                payload["sha"] = sha
+            r = requests.put(url, headers=hdr, json=payload, timeout=10)
+            r.raise_for_status()
+            return True
+        raise RuntimeError("no state store configured")
+
+    def clear(self, key="session"):
+        if self.backend() == "upstash":
+            requests.post(f"{self.redis_url}/set/{key}", data=b"", headers={
+                "Authorization": f"Bearer {self.redis_tok}"}, timeout=10)
+
+
+STORE = Store()
+PENDING = {}       # setup_token -> {client, phone, hash, step, ts}
+JOBS = {}          # job_id -> dict
+JOB_LOCK = asyncio.Lock()
+CLIENT = None      # shared TelegramClient for jobs
+
+
+def auth(authorization: str = Header(default="")):
+    if not APP_TOKEN:
+        return True
+    if authorization != f"Bearer {APP_TOKEN}":
+        raise HTTPException(status_code=401, detail="bad token")
+    return True
+
+
+def setup_done():
+    return bool(STORE.get())
+
+
+# ---------------------------------------------------------------- health + home
+@app.get("/health")
+async def health():
+    return {
+        "ok": True,
+        "telethon": TELETHON,
+        "store": STORE.backend(),
+        "setup": setup_done(),
+        "service": "khazna",
+    }
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home():
+    done = setup_done()
+    state = "الحساب متوصل." if done else "الحساب مش متوصل لسه."
+    link = "" if done else '<p><a href="/setup">افتح صفحة التسجيل</a></p>'
+    return HTMLResponse(PAGE.format(title="خزنة", body=f"<h1>خزنة</h1><p>{state}</p>{link}"))
+
+
+# ---------------------------------------------------------------- setup page
+@app.get("/setup", response_class=HTMLResponse)
+async def setup_page():
+    if setup_done():
+        return HTMLResponse(PAGE.format(
+            title="خزنة",
+            body="<h1>خلصت خلاص</h1><p>الحساب متوصل. الصفحة دي مقفولة.</p>"),
+            status_code=410)
+    if not TELETHON:
+        return HTMLResponse(PAGE.format(
+            title="خزنة", body="<h1>ناقص مكتبة</h1><p>telethon مش متثبت على الخدمة.</p>"),
+            status_code=500)
+    return HTMLResponse(SETUP_HTML)
+
+
+@app.post("/setup/start")
+async def setup_start(request: Request):
+    if setup_done():
+        raise HTTPException(410, "already set up")
+    if not TELETHON:
+        raise HTTPException(500, "telethon missing")
+    data = await request.json()
+    api_id = str(data.get("api_id", "")).strip()
+    api_hash = str(data.get("api_hash", "")).strip()
+    phone = str(data.get("phone", "")).strip()
+    if not api_id.isdigit() or len(api_hash) < 20 or not phone.startswith("+"):
+        return JSONResponse({"ok": False, "error": "BAD_INPUT",
+                             "message": "api_id رقم، api_hash طويل، والرقم يبدأ بـ +"},
+                            status_code=400)
+    client = TelegramClient(StringSession(), int(api_id), api_hash)
+    try:
+        await client.connect()
+        sent = await client.send_code_request(phone)
+    except FloodWaitError as e:
+        return JSONResponse({"ok": False, "error": "FLOOD", "message": f"استنى {e.seconds} ثانية"},
+                            status_code=429)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": "SEND_FAILED", "message": str(e)[:200]},
+                            status_code=400)
+    token = uuid.uuid4().hex
+    PENDING[token] = {"client": client, "phone": phone,
+                      "hash": sent.phone_code_hash, "step": "code", "ts": time.time()}
+    return {"ok": True, "token": token, "step": "code"}
+
+
+@app.post("/setup/code")
+async def setup_code(request: Request):
+    data = await request.json()
+    st = PENDING.get(str(data.get("token", "")))
+    if not st:
+        return JSONResponse({"ok": False, "error": "NO_SESSION",
+                             "message": "الصفحة باظت، ابدأ من الأول"}, status_code=400)
+    try:
+        await st["client"].sign_in(st["phone"], code=str(data.get("code", "")).strip(),
+                                   phone_code_hash=st["hash"])
+    except SessionPasswordNeededError:
+        st["step"] = "password"
+        return {"ok": True, "step": "password"}
+    except PhoneCodeInvalidError:
+        return JSONResponse({"ok": False, "error": "BAD_CODE", "message": "الكود غلط"},
+                            status_code=400)
+    except PhoneCodeExpiredError:
+        return JSONResponse({"ok": False, "error": "EXPIRED", "message": "الكود خلص، ابدأ من الأول"},
+                            status_code=400)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": "CODE_FAILED", "message": str(e)[:200]},
+                            status_code=400)
+    return await finish_setup(st)
+
+
+@app.post("/setup/password")
+async def setup_password(request: Request):
+    data = await request.json()
+    st = PENDING.get(str(data.get("token", "")))
+    if not st:
+        return JSONResponse({"ok": False, "error": "NO_SESSION",
+                             "message": "الصفحة باظت، ابدأ من الأول"}, status_code=400)
+    try:
+        await st["client"].sign_in(password=str(data.get("password", "")))
+    except PasswordHashInvalidError:
+        return JSONResponse({"ok": False, "error": "BAD_PASSWORD",
+                             "message": "الباسورد غلط"}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": "PASSWORD_FAILED", "message": str(e)[:200]},
+                            status_code=400)
+    return await finish_setup(st)
+
+
+async def finish_setup(st):
+    session = st["client"].session.save()
+    try:
+        STORE.set(session)
+        STORE.set(str(st["client"].api_id), "api_id")
+        STORE.set(str(st["client"].api_hash), "api_hash")
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": "STORE_FAILED",
+                             "message": f"مقدرتش أحفظ الجلسة: {str(e)[:120]}"}, status_code=500)
+    try:
+        me = await st["client"].get_me()
+        who = (me.first_name or "") + (" @" + me.username if me.username else "")
+    except Exception:
+        who = ""
+    await st["client"].disconnect()
+    for k, v in list(PENDING.items()):
+        if v is st:
+            PENDING.pop(k, None)
+    return {"ok": True, "step": "done", "account": who}
+
+
+# ---------------------------------------------------------------- jobs
+LINK = re.compile(r"^https?://t\.me/(?:c/)?([A-Za-z0-9_]+)/(\d+)/?(?:\?.*)?$", re.I)
+
+
+@app.post("/jobs")
+async def create_job(request: Request, authorization: str = Header(default="")):
+    auth(authorization)
+    data = await request.json()
+    url = str(data.get("url", "")).strip()
+    m = LINK.match(url)
+    if not m:
+        return JSONResponse({"ok": False, "code": "BAD_LINK"}, status_code=400)
+    if not setup_done():
+        return JSONResponse({"ok": False, "code": "NOT_SET_UP"}, status_code=409)
+    job_id = uuid.uuid4().hex[:12]
+    JOBS[job_id] = {"id": job_id, "state": "queued", "phase": "queued", "pct": 0,
+                    "bytes": None, "title": None, "error": None, "url": url,
+                    "created": time.time()}
+    asyncio.create_task(run_job(job_id, m.group(1), int(m.group(2)), "/c/" in url))
+    return {"ok": True, "job_id": job_id}
+
+
+@app.get("/jobs/{job_id}")
+async def get_job(job_id: str, authorization: str = Header(default="")):
+    auth(authorization)
+    job = JOBS.get(job_id)
+    if not job:
+        return JSONResponse({"ok": False, "code": "NO_JOB"}, status_code=404)
+    out = {k: job[k] for k in ("state", "phase", "pct", "bytes", "title", "error")}
+    out["ok"] = True
+    return out
+
+
+async def client_for_job():
+    global CLIENT
+    session = STORE.get()
+    if not session:
+        raise RuntimeError("NO_SESSION")
+    if CLIENT is None or not CLIENT.is_connected():
+        api_id = STORE.get("api_id")
+        api_hash = STORE.get("api_hash")
+        if not api_id or not api_hash:
+            raise RuntimeError("NO_API_KEYS")
+        CLIENT = TelegramClient(StringSession(session), int(api_id), api_hash)
+        await CLIENT.connect()
+    return CLIENT
+
+
+async def run_job(job_id, chan, msg_id, private):
+    job = JOBS[job_id]
+    deadline = time.time() + JOB_TIMEOUT
+    tmpdir = tempfile.mkdtemp(prefix="khazna-")
+    path = None
+    try:
+        async with JOB_LOCK:
+            job["state"] = "downloading"
+            job["phase"] = "download"
+            client = await client_for_job()
+
+            if private:
+                entity = PeerChannel(int(chan))
+            else:
+                entity = await client.get_entity(chan)
+
+            msg = await client.get_messages(entity, ids=msg_id)
+            if not msg or not msg.media:
+                job.update(state="failed", error="NO_MEDIA")
+                return
+            doc = getattr(msg, "document", None) or getattr(msg, "video", None)
+            size = getattr(doc, "size", None)
+            job["bytes"] = size
+            job["title"] = (getattr(msg, "message", "") or "").strip()[:80] or f"#{msg_id}"
+            if size and size > MAX_BYTES:
+                job.update(state="failed", error="TOO_BIG")
+                return
+
+            def down_cb(received, total):
+                if total:
+                    job["pct"] = min(99, int(received * 100 / total))
+                    job["bytes"] = total
+
+            path = await client.download_media(msg, file=tmpdir, progress_callback=down_cb)
+            if not path:
+                job.update(state="failed", error="DOWNLOAD_FAILED")
+                return
+
+            job.update(phase="upload", pct=0, state="downloading")
+
+            def up_cb(sent, total):
+                if total:
+                    job["pct"] = min(99, int(sent * 100 / total))
+
+            caption = (getattr(msg, "message", "") or "").strip()[:200]
+            await client.send_file("me", path, caption=caption or None,
+                                   progress_callback=up_cb)
+            job.update(state="done", phase="done", pct=100)
+    except asyncio.TimeoutError:
+        job.update(state="failed", error="TIMEOUT")
+    except Exception as e:
+        msg = str(e)[:160]
+        code = "AUTH" if ("session" in msg.lower() or "auth" in msg.lower()) else "ERROR"
+        job.update(state="failed", error=code, message=msg)
+    finally:
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+            if os.path.isdir(tmpdir):
+                os.rmdir(tmpdir)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- pages
+PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>{title}</title><style>
+body{{margin:0;min-height:100vh;background:#0f1115;color:#f1f3f5;
+font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;display:flex;
+align-items:center;justify-content:center;padding:24px}}
+main{{max-width:420px;width:100%}}
+h1{{font-size:22px;margin:0 0 8px}}p{{color:#8b92a0;line-height:1.7;font-size:14px;margin:0 0 10px}}
+a{{color:#ff6b35}}label{{display:block;margin:14px 0 6px;font-size:12px;color:#8b92a0}}
+input{{width:100%;box-sizing:border-box;background:#171a20;border:1px solid rgba(255,255,255,.09);
+border-radius:12px;padding:12px 14px;color:#f1f3f5;font-size:15px;font-family:inherit}}
+input:focus{{outline:0;border-color:rgba(255,107,53,.6)}}
+button{{width:100%;margin-top:18px;padding:13px;border:0;border-radius:12px;background:#ff6b35;
+color:#1a0d06;font-weight:600;font-size:15px;font-family:inherit}}
+button[disabled]{{opacity:.6}}.msg{{margin-top:14px;font-size:13px;color:#e0b25c;min-height:18px}}
+.ok{{color:#3ecf8e}}.step[hidden]{{display:none}}
+</style></head><body><main>{body}</main></body></html>"""
+
+SETUP_HTML = PAGE.format(title="تسجيل خزنة", body="""
+<h1>تسجيل خزنة مرة واحدة</h1>
+<p>هات api_id و api_hash من my.telegram.org، وحط رقمك. الكود هيوصلك في تيليجرام.</p>
+
+<form id="f1" class="step" autocomplete="on">
+  <label for="username">api_id</label>
+  <input id="username" name="username" type="text" inputmode="numeric"
+         autocomplete="username" spellcheck="false" autocapitalize="off">
+  <label for="password">api_hash</label>
+  <input id="password" name="password" type="password" autocomplete="current-password">
+  <label for="phone">رقم التليفون (يبدأ بـ +)</label>
+  <input id="phone" name="phone" type="tel" autocomplete="tel" dir="ltr" placeholder="+201234567890">
+  <button type="submit">ابعث الكود</button>
+  <div class="msg" id="m1"></div>
+</form>
+
+<form id="f2" class="step" hidden>
+  <label for="code">الكود اللي وصلك في تيليجرام</label>
+  <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" dir="ltr">
+  <button type="submit">تأكيد</button>
+  <div class="msg" id="m2"></div>
+</form>
+
+<form id="f3" class="step" hidden>
+  <label for="pwd">باسورد التحقق بخطوتين (لو مفعّل)</label>
+  <input id="pwd" name="password" type="password" autocomplete="current-password">
+  <button type="submit">تأكيد</button>
+  <div class="msg" id="m3"></div>
+</form>
+
+<div id="done" class="step" hidden>
+  <h1 class="ok">تم</h1>
+  <p>الحساب اتوصل والجلسة اتحفظت. الصفحة دي بتتقفل خلاص، تقدر تقفلها.</p>
+</div>
+
+<script>
+let token = "";
+const show = id => ["f1","f2","f3","done"].forEach(x => {
+  const el = document.getElementById(x); if (el) el.hidden = (x !== id);
+});
+const post = async (path, body) => {
+  const r = await fetch(path, {method:"POST", headers:{"content-type":"application/json"},
+                              body: JSON.stringify(body)});
+  return {status: r.status, data: await r.json().catch(() => ({}))};
+};
+document.getElementById("f1").addEventListener("submit", async e => {
+  e.preventDefault();
+  const m = document.getElementById("m1"); m.textContent = "بعت الكود…"; m.className = "msg";
+  const {status, data} = await post("/setup/start", {
+    api_id: document.getElementById("username").value.trim(),
+    api_hash: document.getElementById("password").value.trim(),
+    phone: document.getElementById("phone").value.trim(),
+  });
+  if (data.ok) { token = data.token; show("f2"); m.textContent = ""; }
+  else { m.textContent = data.message || data.error || ("فشل " + status); }
+});
+document.getElementById("f2").addEventListener("submit", async e => {
+  e.preventDefault();
+  const m = document.getElementById("m2"); m.textContent = "بنتأكد…"; m.className = "msg";
+  const {status, data} = await post("/setup/code", {token,
+    code: document.getElementById("code").value.trim()});
+  if (data.ok && data.step === "password") { show("f3"); m.textContent = ""; }
+  else if (data.ok) { show("done"); }
+  else { m.textContent = data.message || data.error || ("فشل " + status); }
+});
+document.getElementById("f3").addEventListener("submit", async e => {
+  e.preventDefault();
+  const m = document.getElementById("m3"); m.textContent = "بنتأكد…"; m.className = "msg";
+  const {status, data} = await post("/setup/password", {token,
+    password: document.getElementById("pwd").value});
+  if (data.ok) { show("done"); }
+  else { m.textContent = data.message || data.error || ("فشل " + status); }
+});
+</script>
+""")
