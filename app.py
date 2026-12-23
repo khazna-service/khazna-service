@@ -11,7 +11,8 @@ Endpoints
   POST /setup/start      {api_id, api_hash, phone}          -> sends the Telegram code
   POST /setup/code       {token, code}                      -> done, or asks for 2FA
   POST /setup/password   {token, password}                  -> done
-  POST /jobs             {url}   (Bearer APP_TOKEN, or x-khazna-client) -> {job_id}
+  POST /jobs             {url, mode}   (Bearer APP_TOKEN, or x-khazna-client) -> {job_id}
+  GET  /file/{id}?k=KEY  streams the media straight to the browser
   GET  /jobs/{id}                                           -> state, phase, pct, bytes
   GET  /saved            (Bearer APP_TOKEN, or x-khazna-client) -> what is in Saved Messages
   GET  /health
@@ -31,7 +32,7 @@ import uuid
 import requests
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 try:
     from telethon import TelegramClient
@@ -372,11 +373,18 @@ async def create_job(request: Request, authorization: str = Header(default=""),
     if not setup_done():
         return JSONResponse({"ok": False, "code": "NOT_SET_UP"}, status_code=409)
     job_id = uuid.uuid4().hex[:12]
+    mode = str(data.get("mode", "device"))
     JOBS[job_id] = {"id": job_id, "state": "queued", "phase": "queued", "pct": 0,
                     "bytes": None, "title": None, "error": None, "url": url,
+                    "chan": m.group(1), "msg_id": int(m.group(2)),
+                    "private": "/c/" in url, "mode": mode, "sent": 0,
                     "created": time.time()}
-    asyncio.create_task(run_job(job_id, m.group(1), int(m.group(2)), "/c/" in url))
-    return {"ok": True, "job_id": job_id}
+    if mode == "saved":
+        asyncio.create_task(run_job(job_id, m.group(1), int(m.group(2)), "/c/" in url))
+        return {"ok": True, "job_id": job_id}
+    # the default: hand the bytes straight to the browser, one transfer, no upload
+    return {"ok": True, "job_id": job_id,
+            "download_url": f"/file/{job_id}?k={CLIENT_KEY}"}
 
 
 @app.get("/jobs/{job_id}")
@@ -419,6 +427,108 @@ async def saved(limit: int = 5, authorization: str = Header(default=""),
     return {"ok": True, "count": len(out), "messages": out}
 
 
+class JobError(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+async def resolve_entity(client, chan, private):
+    if private:
+        return PeerChannel(int(chan))
+    if str(chan).isdigit():
+        for cand in (int(chan), PeerChannel(int(chan))):
+            try:
+                return await client.get_entity(cand)
+            except Exception:
+                pass
+        raise JobError("ID_LINK")
+    try:
+        return await client.get_entity(chan)
+    except Exception:
+        raise JobError("NOT_FOUND")
+
+
+async def open_media(client, chan, msg_id, private, job):
+    entity = await resolve_entity(client, chan, private)
+    msg = await client.get_messages(entity, ids=msg_id)
+    if not msg or not msg.media:
+        raise JobError("NO_MEDIA")
+    doc = getattr(msg, "document", None) or getattr(msg, "video", None)
+    size = getattr(doc, "size", None)
+    job["bytes"] = size
+    job["title"] = (getattr(msg, "message", "") or "").strip()[:80] or f"#{msg_id}"
+    if size and size > MAX_BYTES:
+        raise JobError("TOO_BIG")
+    return msg, doc, size
+
+
+def file_name(doc, job):
+    for a in (getattr(doc, "attributes", None) or []):
+        name = getattr(a, "file_name", None)
+        if name:
+            return name
+    base = re.sub(r"[^\w\- \u0600-\u06FF]+", " ", job.get("title") or "khazna").strip()[:60] or "khazna"
+    return base + ".mp4"
+
+
+@app.get("/file/{job_id}")
+async def download_file(job_id: str, k: str = "", authorization: str = Header(default=""),
+                        client: str = Header(default="", alias="x-khazna-client")):
+    """Stream the media from Telegram straight to the browser. One transfer:
+    nothing is written to disk and nothing is uploaded to Saved Messages."""
+    auth(authorization, client or k)
+    job = JOBS.get(job_id)
+    if not job:
+        return JSONResponse({"ok": False, "code": "NO_JOB"}, status_code=404)
+    if job["state"] in ("streaming", "done"):
+        return JSONResponse({"ok": False, "code": "BUSY"}, status_code=409)
+
+    await JOB_SLOTS.acquire()
+    try:
+        job.update(state="preparing", phase="prepare")
+        c = await client_for_job()
+        msg, doc, size = await open_media(c, job["chan"], job["msg_id"], job["private"], job)
+    except JobError as e:
+        JOB_SLOTS.release()
+        job.update(state="failed", error=e.code)
+        return JSONResponse({"ok": False, "code": e.code}, status_code=409)
+    except Exception as e:
+        JOB_SLOTS.release()
+        msg = (type(e).__name__ + ": " + str(e))[:200]
+        print("file %s failed before streaming: %s" % (job_id, msg), flush=True)
+        job.update(state="failed", error="ERROR", message=msg)
+        return JSONResponse({"ok": False, "code": "ERROR"}, status_code=500)
+
+    name = file_name(doc, job)
+    headers = {"Content-Disposition": 'attachment; filename="%s"' % name.replace('"', '')}
+    if size:
+        headers["Content-Length"] = str(size)
+    ctype = getattr(doc, "mime_type", None) or "application/octet-stream"
+
+    async def gen():
+        sent = 0
+        try:
+            job.update(state="streaming", phase="stream")
+            async for chunk in c.iter_download(msg.media, request_size=512 * 1024):
+                sent += len(chunk)
+                job["sent"] = sent
+                if size:
+                    job["pct"] = min(99, int(sent * 100 / size))
+                yield chunk
+            job.update(state="done", phase="done", pct=100)
+        except asyncio.CancelledError:
+            job.update(state="failed", error="CANCELLED")
+            raise
+        except Exception as e:
+            m = (type(e).__name__ + ": " + str(e))[:200]
+            print("file %s broke mid-stream: %s" % (job_id, m), flush=True)
+            job.update(state="failed", error="ERROR", message=m)
+        finally:
+            JOB_SLOTS.release()
+
+    return StreamingResponse(gen(), media_type=ctype, headers=headers)
+
+
 async def client_for_job():
     global CLIENT
     session = STORE.get()
@@ -457,39 +567,10 @@ async def run_job(job_id, chan, msg_id, private):
             job["state"] = "downloading"
             job["phase"] = "download"
             client = await client_for_job()
-
-            if private:
-                entity = PeerChannel(int(chan))
-            elif str(chan).isdigit():
-                # t.me/<number>/<msg> is an id, not a username. Try it as a chat
-                # id, then as a channel id, before telling him the link is wrong.
-                entity = None
-                for cand in (int(chan), PeerChannel(int(chan))):
-                    try:
-                        entity = await client.get_entity(cand)
-                        break
-                    except Exception:
-                        entity = None
-                if entity is None:
-                    job.update(state="failed", error="ID_LINK")
-                    return
-            else:
-                try:
-                    entity = await client.get_entity(chan)
-                except Exception:
-                    job.update(state="failed", error="NOT_FOUND")
-                    return
-
-            msg = await client.get_messages(entity, ids=msg_id)
-            if not msg or not msg.media:
-                job.update(state="failed", error="NO_MEDIA")
-                return
-            doc = getattr(msg, "document", None) or getattr(msg, "video", None)
-            size = getattr(doc, "size", None)
-            job["bytes"] = size
-            job["title"] = (getattr(msg, "message", "") or "").strip()[:80] or f"#{msg_id}"
-            if size and size > MAX_BYTES:
-                job.update(state="failed", error="TOO_BIG")
+            try:
+                msg, doc, size = await open_media(client, chan, msg_id, private, job)
+            except JobError as e:
+                job.update(state="failed", error=e.code)
                 return
 
             def down_cb(received, total):
