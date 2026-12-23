@@ -447,8 +447,25 @@ async def run_job(job_id, chan, msg_id, private):
 
             if private:
                 entity = PeerChannel(int(chan))
+            elif str(chan).isdigit():
+                # t.me/<number>/<msg> is an id, not a username. Try it as a chat
+                # id, then as a channel id, before telling him the link is wrong.
+                entity = None
+                for cand in (int(chan), PeerChannel(int(chan))):
+                    try:
+                        entity = await client.get_entity(cand)
+                        break
+                    except Exception:
+                        entity = None
+                if entity is None:
+                    job.update(state="failed", error="ID_LINK")
+                    return
             else:
-                entity = await client.get_entity(chan)
+                try:
+                    entity = await client.get_entity(chan)
+                except Exception:
+                    job.update(state="failed", error="NOT_FOUND")
+                    return
 
             msg = await client.get_messages(entity, ids=msg_id)
             if not msg or not msg.media:
@@ -487,7 +504,19 @@ async def run_job(job_id, chan, msg_id, private):
     except Exception as e:
         import traceback
         msg = (type(e).__name__ + ": " + str(e))[:300]
-        code = "AUTH" if ("session" in msg.lower() or "auth" in msg.lower()) else "ERROR"
+        low = msg.lower()
+        if "flood" in low or "wait of" in low:
+            code = "FLOOD"
+        elif "private" in low or "not a participant" in low or "chat admin" in low:
+            code = "PRIVATE"
+        elif "cannot find any entity" in low or "no user has" in low or "username" in low:
+            code = "NOT_FOUND"
+        elif "session" in low or "auth" in low:
+            code = "AUTH"
+        elif "too large" in low or "file is too big" in low:
+            code = "TOO_BIG"
+        else:
+            code = "ERROR"
         print("job %s failed: %s" % (job_id, msg), flush=True)
         traceback.print_exc()
         job.update(state="failed", error=code, message=msg)
