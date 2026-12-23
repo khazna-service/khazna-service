@@ -379,6 +379,7 @@ async def get_job(job_id: str, authorization: str = Header(default=""),
     if not job:
         return JSONResponse({"ok": False, "code": "NO_JOB"}, status_code=404)
     out = {k: job[k] for k in ("state", "phase", "pct", "bytes", "title", "error")}
+    out["message"] = job.get("message")
     out["ok"] = True
     return out
 
@@ -449,8 +450,11 @@ async def run_job(job_id, chan, msg_id, private):
     except asyncio.TimeoutError:
         job.update(state="failed", error="TIMEOUT")
     except Exception as e:
-        msg = str(e)[:160]
+        import traceback
+        msg = (type(e).__name__ + ": " + str(e))[:300]
         code = "AUTH" if ("session" in msg.lower() or "auth" in msg.lower()) else "ERROR"
+        print("job %s failed: %s" % (job_id, msg), flush=True)
+        traceback.print_exc()
         job.update(state="failed", error=code, message=msg)
     finally:
         try:
