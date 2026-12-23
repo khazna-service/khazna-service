@@ -496,7 +496,14 @@ async def download_file(job_id: str, k: str = "", authorization: str = Header(de
     try:
         job.update(state="preparing", phase="prepare")
         c = await client_for_job()
-        msg, doc, size = await open_media(c, job["chan"], job["msg_id"], job["private"], job)
+        # Telegram can hold a lookup for a long time when it is throttling us.
+        # A slot must never be lost to a call that never returns.
+        msg, doc, size = await asyncio.wait_for(
+            open_media(c, job["chan"], job["msg_id"], job["private"], job), timeout=90)
+    except asyncio.TimeoutError:
+        JOB_SLOTS.release()
+        job.update(state="failed", error="TIMEOUT")
+        return JSONResponse({"ok": False, "code": "TIMEOUT"}, status_code=504)
     except JobError as e:
         JOB_SLOTS.release()
         job.update(state="failed", error=e.code)
