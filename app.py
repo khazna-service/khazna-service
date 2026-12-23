@@ -7,11 +7,11 @@ deletes the temp file, and reports what happened. Nothing runs between presses.
 
 Endpoints
   GET  /                 state page
-  GET  /setup            one-time login page (410 once a session is stored)
+  GET  /setup?k=KEY      one-time login page; 404 without the key, 410 once set up
   POST /setup/start      {api_id, api_hash, phone}          -> sends the Telegram code
   POST /setup/code       {token, code}                      -> done, or asks for 2FA
   POST /setup/password   {token, password}                  -> done
-  POST /jobs             {url}   (Bearer APP_TOKEN)         -> {job_id}
+  POST /jobs             {url}   (Bearer APP_TOKEN, or x-khazna-client) -> {job_id}
   GET  /jobs/{id}                                           -> state, phase, pct, bytes
   GET  /health
 
@@ -20,6 +20,7 @@ free host wipes its filesystem on every sleep, restart and deploy.
 """
 import asyncio
 import base64
+import hmac
 import os
 import re
 import tempfile
@@ -47,6 +48,10 @@ except Exception:  # pragma: no cover - lets the box boot even if deps are missi
     TELETHON = False
 
 APP_TOKEN = os.environ.get("APP_TOKEN", "")
+SETUP_KEY = os.environ.get("SETUP_KEY", "")      # one-time secret carried in the /setup link
+CLIENT_KEY = os.environ.get("CLIENT_KEY", "")    # what the front end sends instead of the token
+APP_ORIGINS = [o.strip() for o in os.environ.get(
+    "APP_ORIGINS", "https://khazna-5hj.pages.dev").split(",") if o.strip()]
 MAX_BYTES = 2 * 1024 ** 3          # Telegram refuses bigger from a normal account
 JOB_TIMEOUT = 15 * 60
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
@@ -54,8 +59,9 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 app = FastAPI(title="khazna")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=APP_ORIGINS,
+    allow_origin_regex=r"https://([a-z0-9-]+\.)?khazna-5hj\.pages\.dev",
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -166,12 +172,24 @@ JOB_LOCK = asyncio.Lock()
 CLIENT = None      # shared TelegramClient for jobs
 
 
-def auth(authorization: str = Header(default="")):
+def auth(authorization: str = Header(default=""),
+         client: str = Header(default="", alias="x-khazna-client")):
+    """Two callers: the front end (client key, may only queue and read a job)
+    and anything server-side (Bearer APP_TOKEN)."""
+    if client and CLIENT_KEY and hmac.compare_digest(client, CLIENT_KEY):
+        return True
     if not APP_TOKEN:
         return True
-    if authorization != f"Bearer {APP_TOKEN}":
+    if not authorization or not hmac.compare_digest(authorization, f"Bearer {APP_TOKEN}"):
         raise HTTPException(status_code=401, detail="bad token")
     return True
+
+
+def setup_key_ok(k: str) -> bool:
+    """The /setup page is only reachable through the link with the key in it."""
+    if not SETUP_KEY:
+        return True
+    return bool(k) and hmac.compare_digest(str(k), SETUP_KEY)
 
 
 def setup_done():
@@ -194,13 +212,17 @@ async def health():
 async def home():
     done = setup_done()
     state = "الحساب متوصل." if done else "الحساب مش متوصل لسه."
-    link = "" if done else '<p><a href="/setup">افتح صفحة التسجيل</a></p>'
+    link = ""
     return HTMLResponse(PAGE.format(title="خزنة", body=f"<h1>خزنة</h1><p>{state}</p>{link}"))
 
 
 # ---------------------------------------------------------------- setup page
 @app.get("/setup", response_class=HTMLResponse)
-async def setup_page():
+async def setup_page(k: str = ""):
+    if not setup_key_ok(k):
+        return HTMLResponse(PAGE.format(
+            title="404",
+            body="<h1>مش موجود</h1><p>الصفحة دي مش هنا.</p>"), status_code=404)
     if setup_done():
         return HTMLResponse(PAGE.format(
             title="خزنة",
@@ -214,7 +236,9 @@ async def setup_page():
 
 
 @app.post("/setup/start")
-async def setup_start(request: Request):
+async def setup_start(request: Request, k: str = ""):
+    if not setup_key_ok(k):
+        raise HTTPException(status_code=404, detail="not found")
     if setup_done():
         raise HTTPException(410, "already set up")
     if not TELETHON:
@@ -244,7 +268,9 @@ async def setup_start(request: Request):
 
 
 @app.post("/setup/code")
-async def setup_code(request: Request):
+async def setup_code(request: Request, k: str = ""):
+    if not setup_key_ok(k):
+        raise HTTPException(status_code=404, detail="not found")
     data = await request.json()
     st = PENDING.get(str(data.get("token", "")))
     if not st:
@@ -269,7 +295,9 @@ async def setup_code(request: Request):
 
 
 @app.post("/setup/password")
-async def setup_password(request: Request):
+async def setup_password(request: Request, k: str = ""):
+    if not setup_key_ok(k):
+        raise HTTPException(status_code=404, detail="not found")
     data = await request.json()
     st = PENDING.get(str(data.get("token", "")))
     if not st:
@@ -312,8 +340,9 @@ LINK = re.compile(r"^https?://t\.me/(?:c/)?([A-Za-z0-9_]+)/(\d+)/?(?:\?.*)?$", r
 
 
 @app.post("/jobs")
-async def create_job(request: Request, authorization: str = Header(default="")):
-    auth(authorization)
+async def create_job(request: Request, authorization: str = Header(default=""),
+                     client: str = Header(default="", alias="x-khazna-client")):
+    auth(authorization, client)
     data = await request.json()
     url = str(data.get("url", "")).strip()
     m = LINK.match(url)
@@ -330,8 +359,9 @@ async def create_job(request: Request, authorization: str = Header(default="")):
 
 
 @app.get("/jobs/{job_id}")
-async def get_job(job_id: str, authorization: str = Header(default="")):
-    auth(authorization)
+async def get_job(job_id: str, authorization: str = Header(default=""),
+                  client: str = Header(default="", alias="x-khazna-client")):
+    auth(authorization, client)
     job = JOBS.get(job_id)
     if not job:
         return JSONResponse({"ok": False, "code": "NO_JOB"}, status_code=404)
@@ -478,9 +508,11 @@ let token = "";
 const show = id => ["f1","f2","f3","done"].forEach(x => {
   const el = document.getElementById(x); if (el) el.hidden = (x !== id);
 });
+const K = new URLSearchParams(location.search).get("k") || "";
 const post = async (path, body) => {
-  const r = await fetch(path, {method:"POST", headers:{"content-type":"application/json"},
-                              body: JSON.stringify(body)});
+  const r = await fetch(path + (K ? "?k=" + encodeURIComponent(K) : ""),
+                        {method:"POST", headers:{"content-type":"application/json"},
+                         body: JSON.stringify(body)});
   return {status: r.status, data: await r.json().catch(() => ({}))};
 };
 document.getElementById("f1").addEventListener("submit", async e => {
