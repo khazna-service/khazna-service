@@ -13,6 +13,7 @@ Endpoints
   POST /setup/password   {token, password}                  -> done
   POST /jobs             {url}   (Bearer APP_TOKEN, or x-khazna-client) -> {job_id}
   GET  /jobs/{id}                                           -> state, phase, pct, bytes
+  GET  /saved            (Bearer APP_TOKEN, or x-khazna-client) -> what is in Saved Messages
   GET  /health
 
 The session lives outside this box (Upstash REST or a private GitHub file), because the
@@ -389,6 +390,33 @@ async def get_job(job_id: str, authorization: str = Header(default=""),
     out["message"] = job.get("message")
     out["ok"] = True
     return out
+
+
+@app.get("/saved")
+async def saved(limit: int = 5, authorization: str = Header(default=""),
+                client: str = Header(default="", alias="x-khazna-client")):
+    """Read-only: what the account actually holds in Saved Messages, read through
+    the same connection the jobs use. It proves a finished job landed."""
+    auth(authorization, client)
+    if not setup_done():
+        return JSONResponse({"ok": False, "code": "NOT_SET_UP"}, status_code=409)
+    try:
+        c = await client_for_job()
+        msgs = await c.get_messages("me", limit=max(1, min(int(limit), 20)))
+    except Exception as e:
+        return JSONResponse({"ok": False, "code": "ERROR", "message": str(e)[:200]},
+                            status_code=500)
+    out = []
+    for m in msgs:
+        media = getattr(m, "document", None) or getattr(m, "video", None) or getattr(m, "photo", None)
+        out.append({
+            "id": m.id,
+            "date": m.date.isoformat() if getattr(m, "date", None) else None,
+            "title": (getattr(m, "message", "") or "").strip()[:120],
+            "bytes": getattr(media, "size", None) if media is not None else None,
+            "kind": type(media).__name__ if media is not None else "text",
+        })
+    return {"ok": True, "count": len(out), "messages": out}
 
 
 async def client_for_job():
