@@ -176,7 +176,7 @@ class Store:
 STORE = Store()
 PENDING = {}       # setup_token -> {client, phone, hash, step, ts}
 JOBS = {}          # job_id -> dict
-JOB_LOCK = asyncio.Lock()
+JOB_SLOTS = asyncio.Semaphore(2)   # two at a time: one slow upload must not stall the queue
 CLIENT = None      # shared TelegramClient for jobs
 
 
@@ -439,8 +439,21 @@ async def run_job(job_id, chan, msg_id, private):
     deadline = time.time() + JOB_TIMEOUT
     tmpdir = tempfile.mkdtemp(prefix="khazna-")
     path = None
+    task = asyncio.current_task()
+
+    # A job that hangs must not hold a slot forever: at the deadline it is
+    # marked failed and cancelled, which releases the slot.
+    async def watchdog():
+        await asyncio.sleep(JOB_TIMEOUT)
+        if job.get("state") in ("queued", "downloading"):
+            print("job %s passed %ss, cancelling" % (job_id, JOB_TIMEOUT), flush=True)
+            job.update(state="failed", error="TIMEOUT")
+            if task is not None:
+                task.cancel()
+
+    wd = asyncio.create_task(watchdog())
     try:
-        async with JOB_LOCK:
+        async with JOB_SLOTS:
             job["state"] = "downloading"
             job["phase"] = "download"
             client = await client_for_job()
@@ -499,6 +512,9 @@ async def run_job(job_id, chan, msg_id, private):
             await client.send_file("me", path, caption=caption or None,
                                    progress_callback=up_cb)
             job.update(state="done", phase="done", pct=100)
+    except asyncio.CancelledError:
+        job.update(state="failed", error="TIMEOUT")
+        return
     except asyncio.TimeoutError:
         job.update(state="failed", error="TIMEOUT")
     except Exception as e:
@@ -521,6 +537,7 @@ async def run_job(job_id, chan, msg_id, private):
         traceback.print_exc()
         job.update(state="failed", error=code, message=msg)
     finally:
+        wd.cancel()
         try:
             if path and os.path.exists(path):
                 os.remove(path)
