@@ -101,6 +101,13 @@ class Store:
             return Fernet(k).decrypt(blob[7:].encode()).decode()
         return blob
 
+    # -- the file a key lives in, inside the state repo
+    def _gh_path(self, key="session"):
+        if not key or key == "session":
+            return self.gh_path
+        base = self.gh_path[:-4] if self.gh_path.endswith(".enc") else self.gh_path
+        return f"{base}.{key}.enc"
+
     def get(self, key="session"):
         try:
             if self.backend() == "upstash":
@@ -117,7 +124,7 @@ class Store:
                 return self._dec(raw)
             if self.backend() == "github":
                 r = requests.get(
-                    f"https://api.github.com/repos/{self.gh_repo}/contents/{self.gh_path}",
+                    f"https://api.github.com/repos/{self.gh_repo}/contents/{self._gh_path(key)}",
                     headers={"Authorization": f"Bearer {self.gh_tok}",
                              "Accept": "application/vnd.github+json"},
                     timeout=10,
@@ -144,7 +151,7 @@ class Store:
             r.raise_for_status()
             return True
         if self.backend() == "github":
-            url = f"https://api.github.com/repos/{self.gh_repo}/contents/{self.gh_path}"
+            url = f"https://api.github.com/repos/{self.gh_repo}/contents/{self._gh_path(key)}"
             hdr = {"Authorization": f"Bearer {self.gh_tok}",
                    "Accept": "application/vnd.github+json"}
             sha = None
@@ -330,9 +337,9 @@ async def setup_password(request: Request, k: str = ""):
 async def finish_setup(st):
     session = st["client"].session.save()
     try:
-        STORE.set(session)
         STORE.set(str(st["client"].api_id), "api_id")
         STORE.set(str(st["client"].api_hash), "api_hash")
+        STORE.set(session)          # the session goes last: it is the one that must survive
     except Exception as e:
         return JSONResponse({"ok": False, "error": "STORE_FAILED",
                              "message": f"مقدرتش أحفظ الجلسة: {str(e)[:120]}"}, status_code=500)
