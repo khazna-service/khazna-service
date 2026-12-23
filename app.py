@@ -247,9 +247,22 @@ async def setup_start(request: Request, k: str = ""):
     api_id = str(data.get("api_id", "")).strip()
     api_hash = str(data.get("api_hash", "")).strip()
     phone = str(data.get("phone", "")).strip()
-    if not api_id.isdigit() or len(api_hash) < 20 or not phone.startswith("+"):
-        return JSONResponse({"ok": False, "error": "BAD_INPUT",
-                             "message": "api_id رقم، api_hash طويل، والرقم يبدأ بـ +"},
+    phone = re.sub(r"[\s()\-]", "", phone)
+    if phone.startswith("00"):
+        phone = "+" + phone[2:]
+    elif phone and not phone.startswith("+"):
+        phone = "+" + phone
+    if not api_id.isdigit():
+        return JSONResponse({"ok": False, "error": "BAD_API_ID",
+                             "message": "api_id أرقام بس، زي 1234567 - من my.telegram.org"},
+                            status_code=400)
+    if len(api_hash) < 20:
+        return JSONResponse({"ok": False, "error": "BAD_API_HASH",
+                             "message": "api_hash 32 حرف. انسخه كامل من my.telegram.org"},
+                            status_code=400)
+    if len(phone) < 8 or not phone.startswith("+"):
+        return JSONResponse({"ok": False, "error": "BAD_PHONE",
+                             "message": "الرقم بكود البلد، زي +201019320833"},
                             status_code=400)
     client = TelegramClient(StringSession(), int(api_id), api_hash)
     try:
