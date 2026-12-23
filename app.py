@@ -181,6 +181,53 @@ JOB_SLOTS = asyncio.Semaphore(2)   # two at a time: one slow upload must not sta
 CLIENT = None      # shared TelegramClient for jobs
 
 
+BACK_HOME = "https://khazna-5hj.pages.dev/"
+
+# One plain Arabic line per failure, for a person who landed on the service
+# origin in a browser. The JSON path keeps its codes for the app.
+ERROR_TEXT = {
+    "NO_JOB": "الوظيفة دي مش موجودة. غالبًا الخدمة اتعملهالها تحديث في النص، ارجع وجرّب تاني.",
+    "NOT_SET_UP": "الحساب لسه مش متسجل على الخدمة.",
+    "BUSY": "الوظيفة دي شغالة بالفعل.",
+    "NO_MEDIA": "الرسالة دي مفيهاش ميديا، مجرد كلام.",
+    "PHOTO": "الرسالة دي فيها صورة، مش فيديو.",
+    "ID_LINK": "اللينك ده فيه رقم قناة مش اسمها. افتح الرسالة في تيليجرام وانسخ اللينك من هناك.",
+    "NOT_FOUND": "مش لاقي القناة دي. اتأكد من اللينك، ولو هو صح انسخه من تيليجرام تاني.",
+    "PRIVATE": "الحساب مش عضو في القناة دي، أو القناة خاصة.",
+    "FLOOD": "تيليجرام طالب نستنى شوية قبل ما نجرّب تاني.",
+    "TOO_BIG": "الملف أكبر من 2 جيجا، وتيليجرام بيرفض الحجم ده من حساب عادي.",
+    "TIMEOUT": "خد وقت أطول من المسموح.",
+    "CANCELLED": "التحميل اتوقف.",
+    "BAD_LINK": "ده مش لينك فيديو من تيليجرام.",
+    "BAD_TOKEN": "الخدمة مش عارفة النسخة دي من التطبيق.",
+    "ERROR": "حصلت مشكلة مش متوقعة.",
+}
+
+
+def wants_html(request):
+    return "text/html" in ((request.headers.get("accept") or "").lower())
+
+
+def fail(request, code, status=400, detail=""):
+    """A browser gets a page a person can read; the app gets its code."""
+    if wants_html(request):
+        line = ERROR_TEXT.get(code, ERROR_TEXT["ERROR"])
+        body = ('<h1>خزنة</h1>'
+                '<p>' + line + '</p>'
+                '<p><a href="' + BACK_HOME + '">ارجع لخزنة</a></p>')
+        return HTMLResponse(PAGE.format(title="خزنة", body=body), status_code=status)
+    out = {"ok": False, "code": code}
+    if detail:
+        out["message"] = detail
+    return JSONResponse(out, status_code=status)
+
+
+@app.exception_handler(HTTPException)
+async def http_error(request: Request, exc: HTTPException):
+    code = "BAD_TOKEN" if exc.status_code in (401, 403) else "ERROR"
+    return fail(request, code, exc.status_code)
+
+
 def auth(authorization: str = Header(default=""),
          client: str = Header(default="", alias="x-khazna-client")):
     """Two callers: the front end (client key, may only queue and read a job)
@@ -369,9 +416,9 @@ async def create_job(request: Request, authorization: str = Header(default=""),
     url = str(data.get("url", "")).strip()
     m = LINK.match(url)
     if not m:
-        return JSONResponse({"ok": False, "code": "BAD_LINK"}, status_code=400)
+        return fail(request, "BAD_LINK", 400)
     if not setup_done():
-        return JSONResponse({"ok": False, "code": "NOT_SET_UP"}, status_code=409)
+        return fail(request, "NOT_SET_UP", 409)
     job_id = uuid.uuid4().hex[:12]
     mode = str(data.get("mode", "device"))
     JOBS[job_id] = {"id": job_id, "state": "queued", "phase": "queued", "pct": 0,
@@ -388,12 +435,12 @@ async def create_job(request: Request, authorization: str = Header(default=""),
 
 
 @app.get("/jobs/{job_id}")
-async def get_job(job_id: str, authorization: str = Header(default=""),
+async def get_job(job_id: str, request: Request, authorization: str = Header(default=""),
                   client: str = Header(default="", alias="x-khazna-client")):
     auth(authorization, client)
     job = JOBS.get(job_id)
     if not job:
-        return JSONResponse({"ok": False, "code": "NO_JOB"}, status_code=404)
+        return fail(request, "NO_JOB", 404)
     out = {k: job[k] for k in ("state", "phase", "pct", "bytes", "title", "error")}
     out["message"] = job.get("message")
     out["ok"] = True
@@ -463,6 +510,11 @@ async def open_media(client, chan, msg_id, private, job):
     if not msg or not msg.media:
         raise JobError("NO_MEDIA")
     doc = getattr(msg, "document", None) or getattr(msg, "video", None)
+    photo = getattr(msg, "photo", None)
+    if doc is None and photo is not None:
+        raise JobError("PHOTO")
+    if doc is None:
+        raise JobError("NO_MEDIA")
     size = getattr(doc, "size", None)
     job["bytes"] = size
     job["title"] = (getattr(msg, "message", "") or "").strip()[:80] or f"#{msg_id}"
@@ -481,16 +533,16 @@ def file_name(doc, job):
 
 
 @app.get("/file/{job_id}")
-async def download_file(job_id: str, k: str = "", authorization: str = Header(default=""),
+async def download_file(job_id: str, request: Request, k: str = "", authorization: str = Header(default=""),
                         client: str = Header(default="", alias="x-khazna-client")):
     """Stream the media from Telegram straight to the browser. One transfer:
     nothing is written to disk and nothing is uploaded to Saved Messages."""
     auth(authorization, client or k)
     job = JOBS.get(job_id)
     if not job:
-        return JSONResponse({"ok": False, "code": "NO_JOB"}, status_code=404)
+        return fail(request, "NO_JOB", 404)
     if job["state"] in ("streaming", "done"):
-        return JSONResponse({"ok": False, "code": "BUSY"}, status_code=409)
+        return fail(request, "BUSY", 409)
 
     await JOB_SLOTS.acquire()
     try:
@@ -503,17 +555,17 @@ async def download_file(job_id: str, k: str = "", authorization: str = Header(de
     except asyncio.TimeoutError:
         JOB_SLOTS.release()
         job.update(state="failed", error="TIMEOUT")
-        return JSONResponse({"ok": False, "code": "TIMEOUT"}, status_code=504)
+        return fail(request, "TIMEOUT", 504)
     except JobError as e:
         JOB_SLOTS.release()
         job.update(state="failed", error=e.code)
-        return JSONResponse({"ok": False, "code": e.code}, status_code=409)
+        return fail(request, e.code, 409)
     except Exception as e:
         JOB_SLOTS.release()
         msg = (type(e).__name__ + ": " + str(e))[:200]
         print("file %s failed before streaming: %s" % (job_id, msg), flush=True)
         job.update(state="failed", error="ERROR", message=msg)
-        return JSONResponse({"ok": False, "code": "ERROR"}, status_code=500)
+        return fail(request, "ERROR", 500)
 
     name = file_name(doc, job)
     headers = {"Content-Disposition": 'attachment; filename="%s"' % name.replace('"', '')}
