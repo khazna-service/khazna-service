@@ -444,8 +444,17 @@ async def resolve_entity(client, chan, private):
         raise JobError("ID_LINK")
     try:
         return await client.get_entity(chan)
-    except Exception:
-        raise JobError("NOT_FOUND")
+    except FloodWaitError as e:
+        print("resolve %r flood wait %ss" % (chan, getattr(e, 'seconds', '?')), flush=True)
+        raise JobError("FLOOD")
+    except Exception as e:
+        # only a genuine "no such username" is NOT_FOUND; anything else is a
+        # real fault and must not be dressed up as a bad link
+        low = (type(e).__name__ + ": " + str(e)).lower()
+        print("resolve %r failed: %s" % (chan, low[:160]), flush=True)
+        if "cannot find any entity" in low or "username" in low or "no user has" in low:
+            raise JobError("NOT_FOUND")
+        raise JobError("ERROR")
 
 
 async def open_media(client, chan, msg_id, private, job):
