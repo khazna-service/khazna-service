@@ -703,16 +703,21 @@ def resolve_social(site, url, job=None):
         for pos, ua in enumerate(CRAWLER_UAS):
             isess = requests.Session()
             isess.headers.update({"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"})
-            got = isess.get(embed, timeout=15)
+            got = isess.get(embed, timeout=15, allow_redirects=False)
             if job is not None:
                 job["_sess"] = isess
             last = got.status_code
+            # The only unambiguous "you must sign in" from Instagram is its own
+            # redirect to the login page. A page that loads and carries no media
+            # is Instagram declining this host for a moment, which is a miss.
+            where = (got.headers.get("location") or "").lower()
+            if 300 <= got.status_code < 400:
+                print("social instagram embed %s ua=%s -> %s %s" % (
+                    m2.group(2), ua[:20], got.status_code, where[:80]), flush=True)
+                if "login" in where or "checkpoint" in where:
+                    login_wall = True
+                continue
             text = got.text.replace("\\/", "/").replace('\\"', '"')
-            # Only the crawler view speaks for the post: Instagram hands a browser
-            # user-agent a login shell for the same public reel, and it serves
-            # login pages to a host it is throttling. Both would be a lie here.
-            if pos == 0 and login_marker(text):
-                login_wall = True
             hit = None
             for key, name in (("video_url", "instagram.mp4"), ("display_url", "instagram.jpg")):
                 mm = re.search(r'"' + key + r'":"(https:[^"]+)"', text)
