@@ -200,8 +200,8 @@ ERROR_TEXT = {
     "CANCELLED": "التحميل اتوقف.",
     "BAD_LINK": "ده مش لينك فيديو من تيليجرام.",
     "BAD_TOKEN": "الخدمة مش عارفة النسخة دي من التطبيق.",
-    "UNSUPPORTED": "اللينك ده مش من موقع بنعرفه. خزنة بتاخد لينك تيليجرام، أو تيك توك، أو إكس، أو إنستجرام، أو فيسبوك.",
-    "LOGIN_REQUIRED": "الموقع ده مش بيسلم الفيديو من غير تسجيل دخول. محتاج تدخل بحسابك الأول.",
+    "UNSUPPORTED": "اللينك ده مش من موقع بنعرفه. خزنة بتاخد لينك تيليجرام، أو تيك توك، أو إكس.",
+    "LOGIN_REQUIRED": "إنستجرام وفيسبوك مش بيسلموا الفيديو من غير تسجيل دخول، فخزنة مش بتقدر تنزل منهم. بتشتغل مع تيليجرام وتيك توك وإكس.",
     "BLOCKED": "الموقع رفض الطلب من الخادم. جرّب تاني بعد شوية.",
     "SAVED_TELEGRAM_ONLY": "الحفظ في الرسائل المحفوظة لتيليجرام بس. المواقع التانية بتتحفظ على الجهاز.",
     "QUEUE_TIMEOUT": "فيه تحميل تاني شغال دلوقتي، والوظيفة دي مستنتش. جرّب تاني بعد شوية.",
@@ -420,9 +420,13 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
 SOCIAL = [
     ("tiktok", re.compile(r"^https?://(?:www\.|m\.)?tiktok\.com/", re.I)),
     ("x", re.compile(r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/", re.I)),
-    ("instagram", re.compile(r"^https?://(?:www\.)?instagram\.com/", re.I)),
-    ("facebook", re.compile(r"^https?://(?:www\.|m\.|mbasic\.)?(?:facebook\.com|fb\.watch)/", re.I)),
 ]
+
+# Instagram and Facebook only hand over a video to a signed-in browser. Fetched
+# from a server with no cookies they answer with a login page, so they are not
+# offered as supported, and the person gets told why instead of a failed fetch.
+LOGIN_WALL = re.compile(
+    r"^https?://(?:www\.|m\.|mbasic\.|mobile\.)?(?:instagram\.com|facebook\.com|fb\.watch)/", re.I)
 
 
 def social_site(url):
@@ -441,7 +445,7 @@ def http_get(url, **kw):
 def resolve_social(site, url, job=None):
     """Find the real media URL for a post, or raise a JobError that says why not."""
     got = None
-    if site in ("tiktok", "instagram", "facebook"):
+    if site == "tiktok":
         try:
             sess = requests.Session()
             sess.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
@@ -506,15 +510,6 @@ def resolve_social(site, url, job=None):
         if media.get("mosaic") or media.get("all"):
             raise JobError("NO_MEDIA")
         raise JobError("NO_MEDIA")
-    if site in ("instagram", "facebook"):
-        r = got
-        html = r.text[:3_000_000] if r.status_code == 200 else ""
-        m2 = re.search(r'<meta[^>]+property="og:video(?::secure_url)?"[^>]+content="([^"]+)"', html, re.I)
-        if m2 and "login" not in r.url.lower():
-            return m2.group(1).replace("&amp;", "&"), site + ".mp4"
-        if r.status_code in (404, 410):
-            raise JobError("NOT_FOUND")
-        raise JobError("LOGIN_REQUIRED")
     raise JobError("UNSUPPORTED")
 
 
@@ -527,6 +522,8 @@ async def create_job(request: Request, authorization: str = Header(default=""),
     m = LINK.match(url)
     site = None if m else social_site(url)
     if not m and not site:
+        if LOGIN_WALL.match(url):
+            return fail(request, "LOGIN_REQUIRED", 409)
         return fail(request, "UNSUPPORTED", 400)
     if not setup_done():
         return fail(request, "NOT_SET_UP", 409)
