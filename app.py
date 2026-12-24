@@ -872,6 +872,8 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
         if size:
             hdrs["Content-Length"] = str(size)
         ctype = r.headers.get("content-type") or "application/octet-stream"
+        if ctype in ("application/octet-stream", "binary/octet-stream"):
+            ctype = "video/mp4" if name.endswith(".mp4") else "image/jpeg"
 
         async def gen_http():
             sent = 0
