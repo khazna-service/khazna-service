@@ -27,12 +27,14 @@ import hmac
 import html as htmlmod
 import os
 import re
+import secrets
 import tempfile
 import time
 import uuid
 
 import requests
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
@@ -54,6 +56,12 @@ except Exception:  # pragma: no cover - lets the box boot even if deps are missi
 APP_TOKEN = os.environ.get("APP_TOKEN", "")
 SETUP_KEY = os.environ.get("SETUP_KEY", "")      # one-time secret carried in the /setup link
 CLIENT_KEY = os.environ.get("CLIENT_KEY", "")    # what the front end sends instead of the token
+# A per-IP ceiling on new jobs. A person pressing the button once per link never
+# reaches it; a stranger who found the URL stops at the first thirty. Answers
+# 429 RATE_LIMITED and nothing else.
+RATE_LIMIT_PER_HOUR = int(os.environ.get("RATE_LIMIT_PER_HOUR", "30") or "30")
+RATE_WINDOW = 3600
+RATE_HITS = {}          # ip -> [timestamps of recent jobs]
 APP_ORIGINS = [o.strip() for o in os.environ.get(
     "APP_ORIGINS", "https://khazna-5hj.pages.dev").split(",") if o.strip()]
 MAX_BYTES = 2 * 1024 ** 3          # Telegram refuses bigger from a normal account
@@ -216,23 +224,62 @@ def wants_html(request):
 
 
 def fail(request, code, status=400, detail=""):
-    """A browser gets a page a person can read; the app gets its code."""
+    """A browser gets a page a person can read; the app gets its code and nothing
+    else. Whatever went wrong stays in the server log: no exception text, no
+    hostname, no traceback line ever reaches a caller."""
+    if detail:
+        print("fail %s (%s): %s" % (code, status, str(detail)[:300]), flush=True)
     if wants_html(request):
         line = ERROR_TEXT.get(code, ERROR_TEXT["ERROR"])
         body = ('<h1>خزنة</h1>'
                 '<p>' + line + '</p>'
                 '<p><a href="' + BACK_HOME + '">ارجع لخزنة</a></p>')
         return HTMLResponse(PAGE.format(title="خزنة", body=body), status_code=status)
-    out = {"ok": False, "code": code}
-    if detail:
-        out["message"] = detail
-    return JSONResponse(out, status_code=status)
+    return JSONResponse({"ok": False, "code": code}, status_code=status)
 
 
 @app.exception_handler(HTTPException)
 async def http_error(request: Request, exc: HTTPException):
     code = "BAD_TOKEN" if exc.status_code in (401, 403) else "ERROR"
-    return fail(request, code, exc.status_code)
+    return fail(request, code, exc.status_code, "http %s %s" % (exc.status_code, exc.detail))
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    return fail(request, "ERROR", 422, "validation: %s" % (str(exc)[:200],))
+
+
+@app.exception_handler(Exception)
+async def any_error(request: Request, exc: Exception):
+    print("unhandled %s: %s" % (type(exc).__name__, str(exc)[:200]), flush=True)
+    return fail(request, "ERROR", 500, "%s: %s" % (type(exc).__name__, str(exc)[:200]))
+
+
+def client_ip(request):
+    """Render puts Cloudflare in front of the service; the real caller is the
+    address Cloudflare names, then the first hop of the forwarded chain."""
+    for h in ("cf-connecting-ip", "x-real-ip"):
+        v = (request.headers.get(h) or "").strip()
+        if v:
+            return v
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if xff:
+        return xff
+    return request.client.host if request.client else "unknown"
+
+
+def rate_ok(ip):
+    """True while this caller is under the hourly ceiling for new jobs."""
+    now = time.time()
+    if len(RATE_HITS) > 5000:
+        for k2 in [k3 for k3, v3 in RATE_HITS.items() if not v3 or now - v3[-1] > RATE_WINDOW]:
+            RATE_HITS.pop(k2, None)
+    hits = RATE_HITS.setdefault(ip, [])
+    hits[:] = [t for t in hits if now - t < RATE_WINDOW]
+    if len(hits) >= RATE_LIMIT_PER_HOUR:
+        return False
+    hits.append(now)
+    return True
 
 
 def auth(authorization: str = Header(default=""),
@@ -454,8 +501,57 @@ def http_get(url, **kw):
     return requests.get(url, headers=headers, timeout=25, **kw)
 
 
+def freeapi_resolve(url, site):
+    """A free public resolver reads the post for us and hands back a URL on its own
+    CDN, which this host can fetch even when the platform refuses it directly.
+    It only ever sees the public post URL - never a t.me link, never anything
+    from Mo's account."""
+    try:
+        fu = "https://freeapi.pro/api/alldl?url=" + requests.utils.quote(url, safe="")
+        fg = http_get(fu)
+        print("social %s freeapi -> %s %d bytes" % (
+            site, fg.status_code, len(fg.content or b"")), flush=True)
+        if fg.status_code == 200:
+            mi = (fg.json() or {}).get("mediaInfo") or {}
+            for key, ext in (("videoUrl", ".mp4"), ("thumbnail", ".jpg")):
+                val = mi.get(key)
+                if isinstance(val, str) and val.startswith("http"):
+                    print("social %s freeapi %s %s" % (site, key, val[:80]), flush=True)
+                    return val, site + ext
+    except Exception as e:
+        print("social %s freeapi failed: %s" % (site, str(e)[:80]), flush=True)
+    return None
+
+
+FB_SHORT = re.compile(r"^https?://(?:www\.)?(?:fb\.watch|fb\.gg)/", re.I)
+FB_HOST = re.compile(r"^https?://(?:www\.|m\.|mbasic\.|mobile\.|web\.)?facebook\.com", re.I)
+
+
+def normalize_social_url(site, url):
+    """He copies links from Chrome on Android, so m., mbasic. and fb.watch are his
+    normal case. Those forms answer 403 to the plugin route; the desktop host is
+    the one that answers."""
+    if site != "facebook":
+        return url
+    u = (url or "").strip()
+    if FB_SHORT.match(u) or "/share/" in u:
+        try:
+            r = requests.get(u, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
+                             timeout=20, allow_redirects=True)
+            if r.url and "facebook.com" in r.url:
+                print("social facebook short link -> %s" % (r.url[:140],), flush=True)
+                u = r.url
+        except Exception as e:
+            print("social facebook short link failed: %s" % (str(e)[:100],), flush=True)
+    if FB_HOST.match(u):
+        u = "https://www.facebook.com" + (re.sub(FB_HOST, "", u) or "/")
+    print("social facebook normalised -> %s" % (u[:140],), flush=True)
+    return u
+
+
 def resolve_social(site, url, job=None):
     """Find the real media URL for a post, or raise a JobError that says why not."""
+    url = normalize_social_url(site, url)
     got = None
     if site == "tiktok":
         try:
@@ -469,25 +565,30 @@ def resolve_social(site, url, job=None):
                 len(got.content or b""), got.url[:100]), flush=True)
         except Exception as e:
             print("social %s fetch failed: %s" % (site, str(e)[:120]), flush=True)
-            raise JobError("BLOCKED", "%s: %s" % (type(e).__name__, str(e)[:120]))
-    if site == "tiktok":
-        r = got
-        if r.status_code != 200:
-            raise JobError("NOT_FOUND" if r.status_code in (404, 410) else "ERROR",
-                           "tiktok answered %s" % r.status_code)
-        html = r.text[:3_000_000]
-        for pat in (r'"downloadAddr":"(https:[^"]+)"', r'"playAddr":"(https:[^"]+)"',
-                    r'"contentUrl":"(https:[^"]+)"', r'"play_addr":\{"uri":"([^"]+)"\}'):
-            m2 = re.search(pat, html)
-            if m2:
-                u = m2.group(1).replace("\\u002F", "/").replace("\\/", "/")
-                if u.startswith("http"):
-                    print("social tiktok media %s" % (u[:90],), flush=True)
-                    return u, "tiktok.mp4"
-        if "captcha" in html.lower() and len(html) < 20000:
-            raise JobError("BLOCKED")
-        print("social tiktok: no playAddr in %d bytes" % (len(html),), flush=True)
-        raise JobError("NOT_FOUND")
+        if got is not None:
+            if got.status_code in (404, 410):
+                raise JobError("NOT_FOUND", "tiktok answered %s" % got.status_code)
+            if got.status_code == 200:
+                body = got.text[:3_000_000]
+                for pat in (r'"downloadAddr":"(https:[^"]+)"', r'"playAddr":"(https:[^"]+)"',
+                            r'"contentUrl":"(https:[^"]+)"', r'"play_addr":\{"uri":"([^"]+)"\}'):
+                    m2 = re.search(pat, body)
+                    if m2:
+                        u = m2.group(1).replace("\\u002F", "/").replace("\\/", "/")
+                        if u.startswith("http"):
+                            print("social tiktok media %s" % (u[:90],), flush=True)
+                            return u, "tiktok.mp4"
+                if "captcha" in body.lower() and len(body) < 20000:
+                    raise JobError("BLOCKED", "tiktok captcha")
+                print("social tiktok: no playAddr in %d bytes" % (len(body),), flush=True)
+        # One video in five came back NOT_FOUND while it was alive and public, so a
+        # second method gets a turn before the link is called gone.
+        second = freeapi_resolve(url, "tiktok")
+        if second:
+            return second
+        if got is not None and got.status_code not in (200, 404, 410):
+            raise JobError("BLOCKED", "tiktok answered %s" % got.status_code)
+        raise JobError("NOT_FOUND", "tiktok: both methods found nothing")
     if site == "x":
         m2 = re.search(r"/status(?:es)?/(\d+)", url)
         if not m2:
@@ -523,24 +624,9 @@ def resolve_social(site, url, job=None):
             raise JobError("NO_MEDIA")
         raise JobError("NO_MEDIA")
     if site in ("instagram", "facebook"):
-        # A free public resolver reads the post for us and hands back a URL on its own
-        # CDN, which this host can fetch even when the platform refuses it directly.
-        # It only ever sees the public post URL - never a t.me link, never anything
-        # from Mo's account.
-        try:
-            fu = "https://freeapi.pro/api/alldl?url=" + requests.utils.quote(url, safe="")
-            fg = http_get(fu)
-            print("social %s freeapi -> %s %d bytes" % (
-                site, fg.status_code, len(fg.content or b"")), flush=True)
-            if fg.status_code == 200:
-                mi = (fg.json() or {}).get("mediaInfo") or {}
-                for key, ext in (("videoUrl", ".mp4"), ("thumbnail", ".jpg")):
-                    val = mi.get(key)
-                    if isinstance(val, str) and val.startswith("http"):
-                        print("social %s freeapi %s %s" % (site, key, val[:80]), flush=True)
-                        return val, site + ext
-        except Exception as e:
-            print("social %s freeapi failed: %s" % (site, str(e)[:80]), flush=True)
+        hit = freeapi_resolve(url, site)
+        if hit:
+            return hit
     if site == "instagram":
         m2 = re.search(r"instagram\.com/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
         if not m2:
@@ -596,49 +682,18 @@ def resolve_social(site, url, job=None):
     raise JobError("UNSUPPORTED")
 
 
-@app.post("/diag")
-async def diag(request: Request, authorization: str = Header(default="")):
-    """Temporary: probe free routes from this host."""
-    auth(authorization, "")
-    body = await request.json()
-    out = []
-    for p in body.get("probes", []):
-        name = p.get("name", "?")
-        method = (p.get("method") or "GET").upper()
-        u = p.get("url", "")
-        try:
-            if method == "GET":
-                r = requests.get(u, headers={"User-Agent": UA}, timeout=30)
-            else:
-                r = requests.post(u, json=p.get("data") or {}, headers={"User-Agent": UA,
-                                  "Content-Type": "application/json"}, timeout=30)
-            txt = r.text.replace("\\/", "/").replace('\\"', '"')
-            media = re.findall(r'(https://[^"\s<>\\]+?\.(?:mp4|jpg|jpeg|webp)[^"\s<>\\]*)', txt)
-            out.append({"name": name, "status": r.status_code, "bytes": len(r.content),
-                        "type": r.headers.get("content-type"), "media": media[:3],
-                        "head": txt[:400]})
-        except Exception as e:
-            out.append({"name": name, "error": type(e).__name__ + ": " + str(e)[:90]})
-    checks = []
-    for mu in body.get("fetch", []):
-        try:
-            rr = requests.get(mu, headers={"User-Agent": UA, "Range": "bytes=0-2048"},
-                              timeout=30, stream=True)
-            head = next(rr.iter_content(2048), b"")
-            checks.append({"url": mu[:70], "status": rr.status_code,
-                           "type": rr.headers.get("content-type"), "head": len(head),
-                           "len": rr.headers.get("content-range") or rr.headers.get("content-length")})
-            rr.close()
-        except Exception as e:
-            checks.append({"url": mu[:70], "error": type(e).__name__ + ": " + str(e)[:60]})
-    return {"probes": out, "fetch": checks}
-
-
 @app.post("/jobs")
 async def create_job(request: Request, authorization: str = Header(default=""),
                      client: str = Header(default="", alias="x-khazna-client")):
     auth(authorization, client)
-    data = await request.json()
+    if not rate_ok(client_ip(request)):
+        return fail(request, "RATE_LIMITED", 429, "over %s jobs/hour" % RATE_LIMIT_PER_HOUR)
+    try:
+        data = await request.json()
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        return fail(request, "UNSUPPORTED", 400, "body is not a json object")
     url = str(data.get("url", "")).strip()
     m = LINK.match(url)
     site = None if m else social_site(url)
@@ -646,6 +701,11 @@ async def create_job(request: Request, authorization: str = Header(default=""),
         return fail(request, "UNSUPPORTED", 400)
     if not setup_done():
         return fail(request, "NOT_SET_UP", 409)
+    if len(JOBS) > 200:
+        cut = time.time() - 3600
+        for jid in [k2 for k2, j2 in JOBS.items()
+                    if j2.get("state") in ("done", "failed") and j2.get("created", 0) < cut]:
+            JOBS.pop(jid, None)
     job_id = uuid.uuid4().hex[:12]
     mode = str(data.get("mode", "device"))
     JOBS[job_id] = {"id": job_id, "state": "queued", "phase": "queued", "pct": 0,
@@ -654,6 +714,7 @@ async def create_job(request: Request, authorization: str = Header(default=""),
                     "chan": m.group(1) if m else None,
                     "msg_id": int(m.group(2)) if m else None,
                     "private": "/c/" in url, "mode": mode, "sent": 0,
+                    "ticket": secrets.token_urlsafe(24),
                     "created": time.time()}
     if mode == "saved" and m:
         asyncio.create_task(run_job(job_id, m.group(1), int(m.group(2)), "/c/" in url))
@@ -663,8 +724,10 @@ async def create_job(request: Request, authorization: str = Header(default=""),
         return fail(request, "SAVED_TELEGRAM_ONLY", 400)
     # the default: hand the bytes straight to the browser, one transfer, no upload
     asyncio.create_task(start_watchdog(job_id, 30, "NO_START"))
+    # A ticket good for this one job, so the key itself never lands in a URL,
+    # a browser history or a log.
     return {"ok": True, "job_id": job_id,
-            "download_url": f"/file/{job_id}?k={CLIENT_KEY}"}
+            "download_url": f"/file/{job_id}?t={JOBS[job_id]['ticket']}"}
 
 
 @app.get("/jobs/{job_id}")
@@ -675,7 +738,6 @@ async def get_job(job_id: str, request: Request, authorization: str = Header(def
     if not job:
         return fail(request, "NO_JOB", 404)
     out = {k: job[k] for k in ("state", "phase", "pct", "bytes", "title", "error")}
-    out["message"] = job.get("message")
     out["ok"] = True
     return out
 
@@ -692,8 +754,7 @@ async def saved(limit: int = 5, authorization: str = Header(default=""),
         c = await client_for_job()
         msgs = await c.get_messages("me", limit=max(1, min(int(limit), 20)))
     except Exception as e:
-        return JSONResponse({"ok": False, "code": "ERROR", "message": str(e)[:200]},
-                            status_code=500)
+        return fail(request, "ERROR", 500, "saved: %s" % (str(e)[:200],))
     out = []
     for m in msgs:
         media = getattr(m, "document", None) or getattr(m, "video", None) or getattr(m, "photo", None)
@@ -776,7 +837,10 @@ async def resolve_entity(client, chan, private):
 async def open_media(client, chan, msg_id, private, job):
     entity = await resolve_entity(client, chan, private)
     msg = await client.get_messages(entity, ids=msg_id)
-    if not msg or not msg.media:
+    if not msg:
+        # a typo or a deleted message is not "this message has no video"
+        raise JobError("NOT_FOUND", "no message %s in %r" % (msg_id, chan))
+    if not msg.media:
         raise JobError("NO_MEDIA")
     doc = getattr(msg, "document", None) or getattr(msg, "video", None)
     photo = getattr(msg, "photo", None)
@@ -816,12 +880,15 @@ def file_name(doc, job):
 
 
 @app.get("/file/{job_id}")
-async def download_file(job_id: str, request: Request, k: str = "", authorization: str = Header(default=""),
+async def download_file(job_id: str, request: Request, k: str = "", t: str = "",
+                        authorization: str = Header(default=""),
                         client: str = Header(default="", alias="x-khazna-client")):
     """Stream the media from Telegram straight to the browser. One transfer:
     nothing is written to disk and nothing is uploaded to Saved Messages."""
-    auth(authorization, client or k)
     job = JOBS.get(job_id)
+    ticket = (job or {}).get("ticket") or ""
+    if not (t and ticket and hmac.compare_digest(str(t), ticket)):
+        auth(authorization, client or k)
     if not job:
         return fail(request, "NO_JOB", 404)
     if job["state"] in ("streaming", "done"):
