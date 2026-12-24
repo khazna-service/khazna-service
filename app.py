@@ -863,6 +863,10 @@ async def create_job(request: Request, authorization: str = Header(default=""),
                     "private": "/c/" in url, "mode": mode, "sent": 0,
                     "ticket": secrets.token_urlsafe(24),
                     "created": time.time()}
+    if site and mode != "saved":
+        # Resolve in the background: when the page has the CDN url it fetches the
+        # file itself, and none of those bytes cross this host.
+        asyncio.create_task(prepare_direct(job_id))
     if mode == "saved" and m:
         asyncio.create_task(run_job(job_id, m.group(1), int(m.group(2)), "/c/" in url))
         asyncio.create_task(start_watchdog(job_id, 25, "QUEUE_TIMEOUT"))
@@ -877,6 +881,31 @@ async def create_job(request: Request, authorization: str = Header(default=""),
             "download_url": f"/file/{job_id}?t={JOBS[job_id]['ticket']}"}
 
 
+async def prepare_direct(job_id):
+    """Find the CDN url early and keep it on the job, so the page can save the file
+    straight from the source. Nothing about the session or a resolver's keys goes
+    with it: only the media url the resolver published."""
+    job = JOBS.get(job_id)
+    if not job or not job.get("site"):
+        return
+    try:
+        media_url, name = await asyncio.wait_for(
+            asyncio.to_thread(resolve_social, job["site"], job["url"], job), timeout=75)
+    except asyncio.TimeoutError:
+        print("direct %s: resolve timed out" % job_id, flush=True)
+        return
+    except JobError as e:
+        print("direct %s: %s" % (job_id, e.code), flush=True)
+        return
+    except Exception as e:
+        print("direct %s: %s" % (job_id, type(e).__name__), flush=True)
+        return
+    if usable_media_url(media_url):
+        job["direct_url"] = media_url
+        job["direct_name"] = name
+        print("direct %s: %s" % (job_id, media_url[:90]), flush=True)
+
+
 @app.get("/jobs/{job_id}")
 async def get_job(job_id: str, request: Request, authorization: str = Header(default=""),
                   client: str = Header(default="", alias="x-khazna-client")):
@@ -885,6 +914,9 @@ async def get_job(job_id: str, request: Request, authorization: str = Header(def
     if not job:
         return fail(request, "NO_JOB", 404)
     out = {k: job[k] for k in ("state", "phase", "pct", "bytes", "title", "error")}
+    if job.get("direct_url"):
+        out["direct_url"] = job["direct_url"]
+        out["direct_name"] = job.get("direct_name")
     out["ok"] = True
     return out
 
