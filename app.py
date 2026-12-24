@@ -438,12 +438,16 @@ def http_get(url, **kw):
     return requests.get(url, headers=headers, timeout=25, **kw)
 
 
-def resolve_social(site, url):
+def resolve_social(site, url, job=None):
     """Find the real media URL for a post, or raise a JobError that says why not."""
     got = None
     if site in ("tiktok", "instagram", "facebook"):
         try:
-            got = http_get(url, allow_redirects=True)
+            sess = requests.Session()
+            sess.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+            got = sess.get(url, timeout=25, allow_redirects=True)
+            if job is not None:
+                job["_sess"] = sess
             print("social %s fetch %s -> %s %s %d bytes final=%s" % (
                 site, url[:80], got.status_code, got.headers.get("content-type"),
                 len(got.content or b""), got.url[:100]), flush=True)
@@ -704,11 +708,14 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
         try:
             job.update(state="preparing", phase="prepare")
             media_url, name = await asyncio.wait_for(
-                asyncio.to_thread(resolve_social, job["site"], job["url"]), timeout=45)
-            r = await asyncio.to_thread(http_get, media_url, stream=True,
-                                        headers={"Referer": "https://www.tiktok.com/",
-                                                 "Accept": "*/*",
-                                                 "Range": "bytes=0-"})
+                asyncio.to_thread(resolve_social, job["site"], job["url"], job), timeout=45)
+            sess = job.get("_sess")
+            def open_media():
+                hdrs = {"Referer": job["url"], "Accept": "*/*", "Range": "bytes=0-"}
+                if sess is not None:
+                    return sess.get(media_url, headers=hdrs, stream=True, timeout=25)
+                return http_get(media_url, stream=True, headers=hdrs)
+            r = await asyncio.to_thread(open_media)
             if r.status_code != 200:
                 code = r.status_code
                 r.close()
