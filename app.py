@@ -476,23 +476,35 @@ def resolve_social(site, url, job=None):
         m2 = re.search(r"/status(?:es)?/(\d+)", url)
         if not m2:
             raise JobError("UNSUPPORTED")
-        api = ("https://cdn.syndication.twimg.com/tweet-result?id=%s&lang=en&token=a" % m2.group(1))
-        r = http_get(api)
+        # x answers a logged-out fetch with a script shell, and its own syndication
+        # endpoint refuses us, so ask the public mirror for the post's media list
+        r = http_get("https://api.fxtwitter.com/i/status/%s" % m2.group(1))
+        if r.status_code == 404:
+            raise JobError("NOT_FOUND")
         if r.status_code != 200:
-            raise JobError("NOT_FOUND" if r.status_code in (404, 410) else "LOGIN_REQUIRED")
+            raise JobError("LOGIN_REQUIRED")
         try:
             d = r.json()
         except Exception:
             raise JobError("LOGIN_REQUIRED")
-        best, best_rate = None, -1
-        for md in (d.get("mediaDetails") or []):
-            for v in ((md.get("video_info") or {}).get("variants") or []):
-                if v.get("content_type") == "video/mp4" and int(v.get("bitrate") or 0) > best_rate:
-                    best, best_rate = v.get("url"), int(v.get("bitrate") or 0)
+        t = d.get("tweet") or {}
+        media = t.get("media") or {}
+        best, best_area = None, -1
+        for v in (media.get("videos") or []):
+            if v.get("type") != "video" or not v.get("url"):
+                continue
+            area = int(v.get("width") or 0) * int(v.get("height") or 0)
+            if area > best_area:
+                best, best_area = v["url"], area
         if best:
-            print("social x resolved %s" % (best[:80],), flush=True)
+            print("social x video %s" % (best[:90],), flush=True)
             return best, "x.mp4"
-        print("social x: no mp4 variant for %s" % (url[:80],), flush=True)
+        for ph in (media.get("photos") or []):
+            if ph.get("url"):
+                print("social x photo %s" % (ph["url"][:90],), flush=True)
+                return ph["url"], "x.jpg"
+        if media.get("mosaic") or media.get("all"):
+            raise JobError("NO_MEDIA")
         raise JobError("NO_MEDIA")
     if site in ("instagram", "facebook"):
         r = got
