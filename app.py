@@ -716,7 +716,7 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
                     return sess.get(media_url, headers=hdrs, stream=True, timeout=25)
                 return http_get(media_url, stream=True, headers=hdrs)
             r = await asyncio.to_thread(open_media)
-            if r.status_code != 200:
+            if r.status_code not in (200, 206):
                 code = r.status_code
                 r.close()
                 raise JobError("ERROR", "media fetch answered %s" % code)
