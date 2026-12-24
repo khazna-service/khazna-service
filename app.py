@@ -453,7 +453,8 @@ def resolve_social(site, url):
     if site == "tiktok":
         r = got
         if r.status_code != 200:
-            raise JobError("NOT_FOUND" if r.status_code in (404, 410) else "ERROR")
+            raise JobError("NOT_FOUND" if r.status_code in (404, 410) else "ERROR",
+                           "tiktok answered %s" % r.status_code)
         html = r.text[:3_000_000]
         for pat in (r'"playAddr":"(https:[^"]+)"', r'"downloadAddr":"(https:[^"]+)"',
                     r'"contentUrl":"(https:[^"]+)"', r'"play_addr":\{"uri":"([^"]+)"\}'):
@@ -575,8 +576,9 @@ async def saved(limit: int = 5, authorization: str = Header(default=""),
 
 
 class JobError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, detail=""):
         self.code = code
+        self.detail = detail
 
 
 def load_entities():
@@ -772,7 +774,7 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
         return fail(request, "TIMEOUT", 504)
     except JobError as e:
         JOB_SLOTS.release()
-        job.update(state="failed", error=e.code)
+        job.update(state="failed", error=e.code, message=(getattr(e, "detail", "") or None))
         return fail(request, e.code, 409)
     except Exception as e:
         JOB_SLOTS.release()
