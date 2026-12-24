@@ -530,7 +530,11 @@ def resolve_social(site, url, job=None):
         embed = "https://www.instagram.com/%s/%s/embed/captioned/" % (kind, m2.group(2))
         last = None
         for ua in CRAWLER_UAS:
-            got = http_get(embed, headers={"User-Agent": ua})
+            isess = requests.Session()
+            isess.headers.update({"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"})
+            got = isess.get(embed, timeout=25)
+            if job is not None:
+                job["_sess"] = isess
             last = got.status_code
             text = got.text.replace("\\/", "/").replace('\\"', '"')
             hit = None
@@ -550,7 +554,12 @@ def resolve_social(site, url, job=None):
         raise JobError("LOGIN_REQUIRED")
     if site == "facebook":
         enc = requests.utils.quote(url, safe="")
-        got = http_get("https://www.facebook.com/plugins/video.php?href=%s&show_text=false" % enc)
+        fsess = requests.Session()
+        fsess.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+        got = fsess.get("https://www.facebook.com/plugins/video.php?href=%s&show_text=false" % enc,
+                        timeout=25)
+        if job is not None:
+            job["_sess"] = fsess
         print("social facebook plugin -> %s %d bytes" % (
             got.status_code, len(got.content or b"")), flush=True)
         if got.status_code in (404, 410):
