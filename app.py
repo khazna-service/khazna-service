@@ -577,6 +577,67 @@ def resolve_social(site, url, job=None):
     raise JobError("UNSUPPORTED")
 
 
+@app.get("/diag")
+async def diag(url: str = "", authorization: str = Header(default="")):
+    """Temporary: which free routes can actually reach a public post from here."""
+    auth(authorization, "")
+    out = {}
+    enc = requests.utils.quote(url, safe="")
+    proxies = [
+        ("allorigins", "https://api.allorigins.win/raw?url=" + enc),
+        ("codetabs", "https://api.codetabs.com/v1/proxy?quest=" + enc),
+        ("corsproxy", "https://corsproxy.io/?" + enc),
+        ("jina", "https://r.jina.ai/" + url),
+    ]
+    found = []
+    for name, u in proxies:
+        try:
+            r = requests.get(u, headers={"User-Agent": BOT_UA}, timeout=25)
+            txt = r.text.replace("\\/", "/").replace('\\"', '"')
+            vids = re.findall(r'"(?:video_url|playable_url|playable_url_quality_hd|contentUrl)":"(https:[^"]+)"', txt)
+            mp4s = re.findall(r'(https://[^"\s<>\\]+?\.mp4[^"\s<>\\]*)', txt)
+            jpgs = re.findall(r'"display_url":"(https:[^"]+)"', txt)
+            out[name] = {"status": r.status_code, "bytes": len(r.content),
+                         "video": vids[:1], "mp4": mp4s[:2], "jpg": jpgs[:1]}
+            found += vids[:1] + mp4s[:2]
+        except Exception as e:
+            out[name] = {"error": type(e).__name__ + ": " + str(e)[:80]}
+    apis = [
+        ("igram_get", "GET", "https://igram.world/api/convert?url=" + enc, None),
+        ("igram_post", "POST", "https://igram.world/api/convert", {"url": url}),
+        ("snapsave", "POST", "https://api.snapsave.app/action.php?lang=en", {"url": url}),
+        ("snapinsta", "POST", "https://snapinsta.app/action.php?lang=en", {"url": url}),
+        ("fdown", "POST", "https://fdown.net/download.php", {"URL": url}),
+        ("fbdown", "POST", "https://fbdown.net/download.php", {"URL": url}),
+        ("getfvid", "POST", "https://www.getfvid.com/downloader", {"url": url}),
+    ]
+    for name, method, u, data in apis:
+        try:
+            if method == "GET":
+                r = requests.get(u, headers={"User-Agent": UA}, timeout=25)
+            else:
+                r = requests.post(u, data=data, headers={"User-Agent": UA}, timeout=25)
+            txt = r.text.replace("\\/", "/").replace('\\"', '"')
+            mp4s = re.findall(r'(https://[^"\s<>\\]+?\.mp4[^"\s<>\\]*)', txt)
+            out[name] = {"status": r.status_code, "bytes": len(r.content), "mp4": mp4s[:2]}
+            found += mp4s[:2]
+        except Exception as e:
+            out[name] = {"error": type(e).__name__ + ": " + str(e)[:80]}
+    # can this host fetch the media the proxies found?
+    checks = []
+    for mu in found[:4]:
+        try:
+            rr = requests.get(mu, headers={"User-Agent": UA, "Range": "bytes=0-2048"}, timeout=25, stream=True)
+            head = next(rr.iter_content(2048), b"")
+            checks.append({"url": mu[:80], "status": rr.status_code,
+                           "type": rr.headers.get("content-type"), "head": len(head)})
+            rr.close()
+        except Exception as e:
+            checks.append({"url": mu[:80], "error": type(e).__name__ + ": " + str(e)[:60]})
+    out["_media_from_host"] = checks
+    return out
+
+
 @app.post("/jobs")
 async def create_job(request: Request, authorization: str = Header(default=""),
                      client: str = Header(default="", alias="x-khazna-client")):
