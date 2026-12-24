@@ -430,6 +430,15 @@ SOCIAL = [
 # video plugin. Those pages carry the real media URL. Nothing is signed in and
 # nothing is defeated: it is the page any anonymous visitor's browser loads.
 BOT_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+# Instagram decides by caller which embed it hands over: a crawler gets the page
+# with the media in it, a plain server gets the empty shell. Which one it treats us
+# as depends on the user agent it sees, so try the ones that carry the media.
+CRAWLER_UAS = [
+    BOT_UA,
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "Twitterbot/1.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+]
 
 
 def social_site(url):
@@ -518,20 +527,26 @@ def resolve_social(site, url, job=None):
         if not m2:
             raise JobError("UNSUPPORTED")
         kind = "p" if m2.group(1) == "p" else "reel"
-        got = http_get("https://www.instagram.com/%s/%s/embed/captioned/" % (kind, m2.group(2)),
-                       headers={"User-Agent": BOT_UA})
-        print("social instagram embed %s -> %s %d bytes" % (
-            m2.group(2), got.status_code, len(got.content or b"")), flush=True)
-        if got.status_code in (404, 410):
-            raise JobError("NOT_FOUND")
-        if got.status_code != 200:
-            raise JobError("LOGIN_REQUIRED")
-        text = got.text.replace("\\/", "/").replace('\\"', '"')
-        for key, name in (("video_url", "instagram.mp4"), ("display_url", "instagram.jpg")):
-            mm = re.search(r'"' + key + r'":"(https:[^"]+)"', text)
-            if mm:
-                print("social instagram %s %s" % (key, mm.group(1)[:90]), flush=True)
-                return mm.group(1), name
+        embed = "https://www.instagram.com/%s/%s/embed/captioned/" % (kind, m2.group(2))
+        last = None
+        for ua in CRAWLER_UAS:
+            got = http_get(embed, headers={"User-Agent": ua})
+            last = got.status_code
+            text = got.text.replace("\\/", "/").replace('\\"', '"')
+            hit = None
+            for key, name in (("video_url", "instagram.mp4"), ("display_url", "instagram.jpg")):
+                mm = re.search(r'"' + key + r'":"(https:[^"]+)"', text)
+                if mm:
+                    hit = (mm.group(1), name)
+                    break
+            print("social instagram embed %s ua=%s -> %s %d bytes media=%s" % (
+                m2.group(2), ua[:24], got.status_code, len(got.content or b""),
+                bool(hit)), flush=True)
+            if hit:
+                print("social instagram media %s" % (hit[0][:90],), flush=True)
+                return hit[0], hit[1]
+            if got.status_code in (404, 410):
+                raise JobError("NOT_FOUND")
         raise JobError("LOGIN_REQUIRED")
     if site == "facebook":
         enc = requests.utils.quote(url, safe="")
