@@ -22,6 +22,7 @@ free host wipes its filesystem on every sleep, restart and deploy.
 """
 import asyncio
 import base64
+import json
 import hmac
 import os
 import re
@@ -482,6 +483,23 @@ class JobError(Exception):
         self.code = code
 
 
+def load_entities():
+    raw = STORE.get("entities")
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+
+def save_entities(d):
+    try:
+        STORE.set(json.dumps(d), "entities")
+    except Exception as e:
+        print("could not save the entity cache: %s" % (str(e)[:120],), flush=True)
+
+
 async def resolve_entity(client, chan, private):
     if private:
         return PeerChannel(int(chan))
@@ -492,19 +510,38 @@ async def resolve_entity(client, chan, private):
             except Exception:
                 pass
         raise JobError("ID_LINK")
+    # A channel already seen goes straight from the cache: no username lookup,
+    # so no flood wait and no cold-start penalty. Telegram's own answer is only
+    # asked for once per channel.
+    key = str(chan).lower()
+    cached = load_entities().get(key)
+    if cached and cached.get("id") and cached.get("hash"):
+        try:
+            return await client.get_input_entity(
+                PeerChannel(int(cached["id"]), int(cached["hash"])))
+        except Exception as e:
+            print("cached peer for %r did not work: %s" % (chan, str(e)[:100]), flush=True)
     try:
-        return await client.get_entity(chan)
+        ent = await client.get_entity(chan)
     except FloodWaitError as e:
         print("resolve %r flood wait %ss" % (chan, getattr(e, 'seconds', '?')), flush=True)
         raise JobError("FLOOD")
     except Exception as e:
-        # only a genuine "no such username" is NOT_FOUND; anything else is a
-        # real fault and must not be dressed up as a bad link
         low = (type(e).__name__ + ": " + str(e)).lower()
         print("resolve %r failed: %s" % (chan, low[:160]), flush=True)
         if "cannot find any entity" in low or "username" in low or "no user has" in low:
             raise JobError("NOT_FOUND")
         raise JobError("ERROR")
+    try:
+        d = load_entities()
+        d[key] = {"id": ent.id, "hash": getattr(ent, "access_hash", 0) or 0,
+                  "title": getattr(ent, "title", "") or ""}
+        if len(d) > 60:
+            d = dict(list(d.items())[-60:])
+        save_entities(d)
+    except Exception:
+        pass
+    return ent
 
 
 async def open_media(client, chan, msg_id, private, job):
