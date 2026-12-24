@@ -38,7 +38,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Str
 try:
     from telethon import TelegramClient
     from telethon.sessions import StringSession
-    from telethon.tl.types import PeerChannel
+    from telethon.tl.types import PeerChannel, InputPeerChannel
     from telethon.errors import (
         SessionPasswordNeededError,
         PhoneCodeInvalidError,
@@ -613,8 +613,7 @@ async def resolve_entity(client, chan, private):
     cached = load_entities().get(key)
     if cached and cached.get("id") and cached.get("hash"):
         try:
-            return await client.get_input_entity(
-                PeerChannel(int(cached["id"]), int(cached["hash"])))
+            return InputPeerChannel(int(cached["id"]), int(cached["hash"]))
         except Exception as e:
             print("cached peer for %r did not work: %s" % (chan, str(e)[:100]), flush=True)
     try:
