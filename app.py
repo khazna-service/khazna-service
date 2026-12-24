@@ -456,14 +456,16 @@ def resolve_social(site, url):
             raise JobError("NOT_FOUND" if r.status_code in (404, 410) else "ERROR")
         html = r.text[:3_000_000]
         for pat in (r'"playAddr":"(https:[^"]+)"', r'"downloadAddr":"(https:[^"]+)"',
-                    r'"contentUrl":"(https:[^"]+)"'):
+                    r'"contentUrl":"(https:[^"]+)"', r'"play_addr":\{"uri":"([^"]+)"\}'):
             m2 = re.search(pat, html)
             if m2:
-                u = m2.group(1).encode().decode("unicode_escape")
+                u = m2.group(1).replace("\\u002F", "/").replace("\\/", "/")
                 if u.startswith("http"):
+                    print("social tiktok media %s" % (u[:90],), flush=True)
                     return u, "tiktok.mp4"
-        if "captcha" in html.lower() or "verify" in html.lower():
+        if "captcha" in html.lower() and len(html) < 20000:
             raise JobError("BLOCKED")
+        print("social tiktok: no playAddr in %d bytes" % (len(html),), flush=True)
         raise JobError("NOT_FOUND")
     if site == "x":
         m2 = re.search(r"/status(?:es)?/(\d+)", url)
