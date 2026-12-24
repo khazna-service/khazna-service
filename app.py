@@ -732,9 +732,10 @@ def resolve_social(site, url, job=None):
                 return hit[0], hit[1]
             if got.status_code in (404, 410):
                 raise JobError("NOT_FOUND")
-        # The post itself never said "log in". Instagram just did not hand this
-        # host the media, which is a miss, not a sign-in wall.
-        raise JobError("LOGIN_REQUIRED" if login_wall else "RESOLVER_MISS",
+        # Instagram never says "this post needs a login" in a way this host can
+        # trust: when it is throttling an address it redirects every embed to its
+        # login page, so that redirect is a miss here, not a sign-in wall.
+        raise JobError("RESOLVER_MISS",
                        "instagram: login_wall=%s last=%s" % (login_wall, last))
     if site == "facebook":
         enc = requests.utils.quote(url, safe="")
