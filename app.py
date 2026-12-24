@@ -639,7 +639,21 @@ def tikwm_resolve(url):
 
 def resolver_chain(url, site):
     """Every free resolver we have, in order. The first real media url wins, and
-    only when all of them fail is the post called a miss."""
+    only when all of them fail is the post called a miss.
+
+    The order is the order they answer in, measured on a live post. For facebook
+    cobalt answers in about a second and freeapi can sit on its own eight-second
+    read timeout before retrying, so freeapi first meant a source url landing at
+    ten seconds, after the page had already started the proxy: the download was
+    correct and cost the host the bandwidth the whole change was meant to save."""
+    if site == "facebook":
+        hit = cobalt_resolve(url, site)
+        if hit:
+            return hit
+        hit = freeapi_resolve(url, site, attempts=2, gap=1.2)
+        if hit:
+            return hit
+        return None
     hit = freeapi_resolve(url, site, attempts=2, gap=1.2)
     if hit:
         return hit
