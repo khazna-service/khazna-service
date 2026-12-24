@@ -641,12 +641,16 @@ def resolver_chain(url, site):
     """Every free resolver we have, in order. The first real media url wins, and
     only when all of them fail is the post called a miss.
 
-    The order is the order they answer in, measured on a live post. For facebook
-    cobalt answers in about a second and freeapi can sit on its own eight-second
-    read timeout before retrying, so freeapi first meant a source url landing at
-    ten seconds, after the page had already started the proxy: the download was
-    correct and cost the host the bandwidth the whole change was meant to save."""
-    if site == "facebook":
+    The order is the order they answer in, measured on live posts. For facebook
+    and instagram cobalt answers in about a second, and freeapi can sit on its
+    own eight-second read timeout before retrying: freeapi first meant a source
+    url landing at ten to thirteen seconds, after the page had already started
+    the proxy, so the download was correct and cost the host exactly the
+    bandwidth this was meant to save. Both cobalt answers were checked to be
+    real files (206 on a one-byte range, the full size behind it) and to allow
+    the page's origin (access-control-allow-origin: *). freeapi stays behind
+    cobalt: a resolver that is slow today is still a resolver that answers."""
+    if site in ("facebook", "instagram"):
         hit = cobalt_resolve(url, site)
         if hit:
             return hit
