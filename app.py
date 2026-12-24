@@ -456,7 +456,7 @@ def resolve_social(site, url):
             raise JobError("NOT_FOUND" if r.status_code in (404, 410) else "ERROR",
                            "tiktok answered %s" % r.status_code)
         html = r.text[:3_000_000]
-        for pat in (r'"playAddr":"(https:[^"]+)"', r'"downloadAddr":"(https:[^"]+)"',
+        for pat in (r'"downloadAddr":"(https:[^"]+)"', r'"playAddr":"(https:[^"]+)"',
                     r'"contentUrl":"(https:[^"]+)"', r'"play_addr":\{"uri":"([^"]+)"\}'):
             m2 = re.search(pat, html)
             if m2:
@@ -706,10 +706,13 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
             media_url, name = await asyncio.wait_for(
                 asyncio.to_thread(resolve_social, job["site"], job["url"]), timeout=45)
             r = await asyncio.to_thread(http_get, media_url, stream=True,
-                                        headers={"Referer": job["url"]})
+                                        headers={"Referer": "https://www.tiktok.com/",
+                                                 "Accept": "*/*",
+                                                 "Range": "bytes=0-"})
             if r.status_code != 200:
+                code = r.status_code
                 r.close()
-                raise JobError("ERROR")
+                raise JobError("ERROR", "media fetch answered %s" % code)
         except asyncio.TimeoutError:
             JOB_SLOTS.release()
             job.update(state="failed", error="TIMEOUT")
