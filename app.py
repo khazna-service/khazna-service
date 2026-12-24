@@ -719,12 +719,12 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
             media_url, name = await asyncio.wait_for(
                 asyncio.to_thread(resolve_social, job["site"], job["url"], job), timeout=45)
             sess = job.get("_sess")
-            def open_media():
+            def open_cdn():
                 hdrs = {"Referer": job["url"], "Accept": "*/*", "Range": "bytes=0-"}
                 if sess is not None:
                     return sess.get(media_url, headers=hdrs, stream=True, timeout=25)
                 return http_get(media_url, stream=True, headers=hdrs)
-            r = await asyncio.to_thread(open_media)
+            r = await asyncio.to_thread(open_cdn)
             if r.status_code not in (200, 206):
                 code = r.status_code
                 r.close()
