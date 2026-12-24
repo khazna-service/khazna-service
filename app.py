@@ -440,8 +440,18 @@ def http_get(url, **kw):
 
 def resolve_social(site, url):
     """Find the real media URL for a post, or raise a JobError that says why not."""
+    got = None
+    if site in ("tiktok", "instagram", "facebook"):
+        try:
+            got = http_get(url, allow_redirects=True)
+            print("social %s fetch %s -> %s %s %d bytes final=%s" % (
+                site, url[:80], got.status_code, got.headers.get("content-type"),
+                len(got.content or b""), got.url[:100]), flush=True)
+        except Exception as e:
+            print("social %s fetch failed: %s" % (site, str(e)[:120]), flush=True)
+            raise JobError("ERROR")
     if site == "tiktok":
-        r = http_get(url, allow_redirects=True)
+        r = got
         if r.status_code != 200:
             raise JobError("NOT_FOUND" if r.status_code in (404, 410) else "ERROR")
         html = r.text[:3_000_000]
@@ -472,11 +482,13 @@ def resolve_social(site, url):
             for v in ((md.get("video_info") or {}).get("variants") or []):
                 if v.get("content_type") == "video/mp4" and int(v.get("bitrate") or 0) > best_rate:
                     best, best_rate = v.get("url"), int(v.get("bitrate") or 0)
-        if not best:
-            raise JobError("NO_MEDIA")
-        return best, "x.mp4"
+        if best:
+            print("social x resolved %s" % (best[:80],), flush=True)
+            return best, "x.mp4"
+        print("social x: no mp4 variant for %s" % (url[:80],), flush=True)
+        raise JobError("NO_MEDIA")
     if site in ("instagram", "facebook"):
-        r = http_get(url, allow_redirects=True)
+        r = got
         html = r.text[:3_000_000] if r.status_code == 200 else ""
         m2 = re.search(r'<meta[^>]+property="og:video(?::secure_url)?"[^>]+content="([^"]+)"', html, re.I)
         if m2 and "login" not in r.url.lower():
