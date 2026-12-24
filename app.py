@@ -522,6 +522,25 @@ def resolve_social(site, url, job=None):
         if media.get("mosaic") or media.get("all"):
             raise JobError("NO_MEDIA")
         raise JobError("NO_MEDIA")
+    if site in ("instagram", "facebook"):
+        # A free public resolver reads the post for us and hands back a URL on its own
+        # CDN, which this host can fetch even when the platform refuses it directly.
+        # It only ever sees the public post URL - never a t.me link, never anything
+        # from Mo's account.
+        try:
+            fu = "https://freeapi.pro/api/alldl?url=" + requests.utils.quote(url, safe="")
+            fg = http_get(fu)
+            print("social %s freeapi -> %s %d bytes" % (
+                site, fg.status_code, len(fg.content or b"")), flush=True)
+            if fg.status_code == 200:
+                mi = (fg.json() or {}).get("mediaInfo") or {}
+                for key, ext in (("videoUrl", ".mp4"), ("thumbnail", ".jpg")):
+                    val = mi.get(key)
+                    if isinstance(val, str) and val.startswith("http"):
+                        print("social %s freeapi %s %s" % (site, key, val[:80]), flush=True)
+                        return val, site + ext
+        except Exception as e:
+            print("social %s freeapi failed: %s" % (site, str(e)[:80]), flush=True)
     if site == "instagram":
         m2 = re.search(r"instagram\.com/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
         if not m2:
