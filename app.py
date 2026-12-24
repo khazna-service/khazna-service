@@ -24,6 +24,7 @@ import asyncio
 import base64
 import json
 import hmac
+import html as htmlmod
 import os
 import re
 import tempfile
@@ -200,8 +201,8 @@ ERROR_TEXT = {
     "CANCELLED": "التحميل اتوقف.",
     "BAD_LINK": "ده مش لينك فيديو من تيليجرام.",
     "BAD_TOKEN": "الخدمة مش عارفة النسخة دي من التطبيق.",
-    "UNSUPPORTED": "اللينك ده مش من موقع بنعرفه. خزنة بتاخد لينك تيليجرام، أو تيك توك، أو إكس.",
-    "LOGIN_REQUIRED": "إنستجرام وفيسبوك مش بيسلموا الفيديو من غير تسجيل دخول، فخزنة مش بتقدر تنزل منهم. بتشتغل مع تيليجرام وتيك توك وإكس.",
+    "UNSUPPORTED": "اللينك ده مش من موقع بنعرفه. خزنة بتاخد لينك تيليجرام، أو تيك توك، أو إكس، أو إنستجرام، أو فيسبوك.",
+    "LOGIN_REQUIRED": "الموقع ده مش بيسلم الفيديو من غير تسجيل دخول. محتاج تدخل بحسابك الأول.",
     "BLOCKED": "الموقع رفض الطلب من الخادم. جرّب تاني بعد شوية.",
     "SAVED_TELEGRAM_ONLY": "الحفظ في الرسائل المحفوظة لتيليجرام بس. المواقع التانية بتتحفظ على الجهاز.",
     "QUEUE_TIMEOUT": "فيه تحميل تاني شغال دلوقتي، والوظيفة دي مستنتش. جرّب تاني بعد شوية.",
@@ -420,13 +421,15 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
 SOCIAL = [
     ("tiktok", re.compile(r"^https?://(?:www\.|m\.)?tiktok\.com/", re.I)),
     ("x", re.compile(r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/", re.I)),
+    ("instagram", re.compile(r"^https?://(?:www\.)?instagram\.com/", re.I)),
+    ("facebook", re.compile(r"^https?://(?:www\.|m\.|mbasic\.|mobile\.)?(?:facebook\.com|fb\.watch)/", re.I)),
 ]
 
-# Instagram and Facebook only hand over a video to a signed-in browser. Fetched
-# from a server with no cookies they answer with a login page, so they are not
-# offered as supported, and the person gets told why instead of a failed fetch.
-LOGIN_WALL = re.compile(
-    r"^https?://(?:www\.|m\.|mbasic\.|mobile\.)?(?:instagram\.com|facebook\.com|fb\.watch)/", re.I)
+# Instagram and Facebook will not hand a post to a plain logged-out fetch, but both
+# still serve their own embed pages to anyone: instagram's /embed/ and facebook's
+# video plugin. Those pages carry the real media URL. Nothing is signed in and
+# nothing is defeated: it is the page any anonymous visitor's browser loads.
+BOT_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
 
 
 def social_site(url):
@@ -510,6 +513,43 @@ def resolve_social(site, url, job=None):
         if media.get("mosaic") or media.get("all"):
             raise JobError("NO_MEDIA")
         raise JobError("NO_MEDIA")
+    if site == "instagram":
+        m2 = re.search(r"instagram\.com/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+        if not m2:
+            raise JobError("UNSUPPORTED")
+        kind = "p" if m2.group(1) == "p" else "reel"
+        got = http_get("https://www.instagram.com/%s/%s/embed/captioned/" % (kind, m2.group(2)),
+                       headers={"User-Agent": BOT_UA})
+        print("social instagram embed %s -> %s %d bytes" % (
+            m2.group(2), got.status_code, len(got.content or b"")), flush=True)
+        if got.status_code in (404, 410):
+            raise JobError("NOT_FOUND")
+        if got.status_code != 200:
+            raise JobError("LOGIN_REQUIRED")
+        text = got.text.replace("\\/", "/").replace('\\"', '"')
+        for key, name in (("video_url", "instagram.mp4"), ("display_url", "instagram.jpg")):
+            mm = re.search(r'"' + key + r'":"(https:[^"]+)"', text)
+            if mm:
+                print("social instagram %s %s" % (key, mm.group(1)[:90]), flush=True)
+                return mm.group(1), name
+        raise JobError("LOGIN_REQUIRED")
+    if site == "facebook":
+        enc = requests.utils.quote(url, safe="")
+        got = http_get("https://www.facebook.com/plugins/video.php?href=%s&show_text=false" % enc)
+        print("social facebook plugin -> %s %d bytes" % (
+            got.status_code, len(got.content or b"")), flush=True)
+        if got.status_code in (404, 410):
+            raise JobError("NOT_FOUND")
+        if got.status_code != 200:
+            raise JobError("LOGIN_REQUIRED")
+        text = got.text.replace("\\/", "/").replace('\\"', '"')
+        for mm in re.finditer(r'(https://[^"\s<>\\]+?\.mp4[^"\s<>\\]*)', text):
+            u = htmlmod.unescape(mm.group(1))
+            if "static.xx.fbcdn" in u:
+                continue
+            print("social facebook media %s" % (u[:90],), flush=True)
+            return u, "facebook.mp4"
+        raise JobError("LOGIN_REQUIRED")
     raise JobError("UNSUPPORTED")
 
 
@@ -522,8 +562,6 @@ async def create_job(request: Request, authorization: str = Header(default=""),
     m = LINK.match(url)
     site = None if m else social_site(url)
     if not m and not site:
-        if LOGIN_WALL.match(url):
-            return fail(request, "LOGIN_REQUIRED", 409)
         return fail(request, "UNSUPPORTED", 400)
     if not setup_done():
         return fail(request, "NOT_SET_UP", 409)
