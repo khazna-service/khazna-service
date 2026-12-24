@@ -31,6 +31,7 @@ import secrets
 import tempfile
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import requests
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -309,11 +310,25 @@ def setup_done():
 
 # ---------------------------------------------------------------- health + home
 @app.get("/health")
-async def health():
+async def health(request: Request, authorization: str = Header(default=""),
+                 client: str = Header(default="", alias="x-khazna-client")):
+    """Anyone may ask whether the service is up, and gets that and nothing else:
+    where the session lives is nobody's business but the app's. The full answer
+    needs the same code every other call needs."""
+    known = False
+    try:
+        if client and CLIENT_KEY and hmac.compare_digest(client, CLIENT_KEY):
+            known = True
+        elif authorization and APP_TOKEN and hmac.compare_digest(
+                authorization, "Bearer " + APP_TOKEN):
+            known = True
+    except Exception:
+        known = False
+    if not known:
+        return {"ok": True}
     return {
         "ok": True,
         "telethon": TELETHON,
-        "store": STORE.backend(),
         "setup": setup_done(),
         "service": "khazna",
     }
@@ -502,6 +517,22 @@ def http_get(url, **kw):
     return requests.get(url, headers=headers, timeout=25, **kw)
 
 
+def usable_media_url(u):
+    """A resolver that answers with a mangled host must not become a download.
+    freeapi.pro has handed back "https://snapsave.app&dl=1" for a live reel, and
+    fetching that fails DNS every time, so the URL is checked before it is used."""
+    if not isinstance(u, str) or not u.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        parts = urlsplit(u)
+        host = parts.hostname or ""
+    except Exception:
+        return False
+    if not parts.netloc or "." not in host or "&" in host or " " in host:
+        return False
+    return True
+
+
 def freeapi_resolve(url, site):
     """A free public resolver reads the post for us and hands back a URL on its own
     CDN, which this host can fetch even when the platform refuses it directly.
@@ -514,11 +545,20 @@ def freeapi_resolve(url, site):
             site, fg.status_code, len(fg.content or b"")), flush=True)
         if fg.status_code == 200:
             mi = (fg.json() or {}).get("mediaInfo") or {}
-            for key, ext in (("videoUrl", ".mp4"), ("thumbnail", ".jpg")):
-                val = mi.get(key)
-                if isinstance(val, str) and val.startswith("http"):
-                    print("social %s freeapi %s %s" % (site, key, val[:80]), flush=True)
-                    return val, site + ext
+            video = mi.get("videoUrl")
+            if isinstance(video, str) and video.startswith("http"):
+                if usable_media_url(video):
+                    print("social %s freeapi videoUrl %s" % (site, video[:80]), flush=True)
+                    return video, site + ".mp4"
+                # the post was found but the video URL it gave is broken: a
+                # thumbnail is not the video, so this counts as no answer
+                print("social %s freeapi handed back an unusable video url: %r" % (
+                    site, video[:70]), flush=True)
+                return None
+            thumb = mi.get("thumbnail")
+            if isinstance(thumb, str) and usable_media_url(thumb):
+                print("social %s freeapi thumbnail %s" % (site, thumb[:80]), flush=True)
+                return thumb, site + ".jpg"
     except Exception as e:
         print("social %s freeapi failed: %s" % (site, str(e)[:80]), flush=True)
     return None
@@ -576,7 +616,7 @@ def resolve_social(site, url, job=None):
                     m2 = re.search(pat, body)
                     if m2:
                         u = m2.group(1).replace("\\u002F", "/").replace("\\/", "/")
-                        if u.startswith("http"):
+                        if usable_media_url(u):
                             print("social tiktok media %s" % (u[:90],), flush=True)
                             return u, "tiktok.mp4"
                 if "captcha" in body.lower() and len(body) < 20000:
@@ -934,7 +974,10 @@ async def serve_job(job, request, free_slot):
                 if sess is not None:
                     return sess.get(media_url, headers=hdrs, stream=True, timeout=25)
                 return http_get(media_url, stream=True, headers=hdrs)
-            r = await asyncio.to_thread(open_cdn)
+            try:
+                r = await asyncio.to_thread(open_cdn)
+            except Exception as e:
+                raise JobError("BLOCKED", "media fetch raised %s" % type(e).__name__)
             if r.status_code not in (200, 206):
                 code = r.status_code
                 r.close()
