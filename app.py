@@ -200,6 +200,10 @@ ERROR_TEXT = {
     "CANCELLED": "التحميل اتوقف.",
     "BAD_LINK": "ده مش لينك فيديو من تيليجرام.",
     "BAD_TOKEN": "الخدمة مش عارفة النسخة دي من التطبيق.",
+    "UNSUPPORTED": "اللينك ده مش من موقع بنعرفه. خزنة بتاخد لينك تيليجرام، أو تيك توك، أو إكس، أو إنستجرام، أو فيسبوك.",
+    "LOGIN_REQUIRED": "الموقع ده مش بيسلم الفيديو من غير تسجيل دخول. محتاج تدخل بحسابك الأول.",
+    "BLOCKED": "الموقع رفض الطلب من الخادم. جرّب تاني بعد شوية.",
+    "SAVED_TELEGRAM_ONLY": "الحفظ في الرسائل المحفوظة لتيليجرام بس. المواقع التانية بتتحفظ على الجهاز.",
     "QUEUE_TIMEOUT": "فيه تحميل تاني شغال دلوقتي، والوظيفة دي مستنتش. جرّب تاني بعد شوية.",
     "NO_START": "المتصفح مقالش إنه بدأ التحميل. اضغط تاني على لينك.",
     "ERROR": "حصلت مشكلة مش متوقعة.",
@@ -409,6 +413,79 @@ async def finish_setup(st):
 # ---------------------------------------------------------------- jobs
 LINK = re.compile(r"^https?://t\.me/(?:c/)?([A-Za-z0-9_]+)/(\d+)/?(?:\?.*)?$", re.I)
 
+# The social sites: each one is resolved to a real media URL, then streamed the
+# same way a Telegram file is. Nothing is fetched in full on the server.
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+SOCIAL = [
+    ("tiktok", re.compile(r"^https?://(?:www\.|m\.)?tiktok\.com/", re.I)),
+    ("x", re.compile(r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/", re.I)),
+    ("instagram", re.compile(r"^https?://(?:www\.)?instagram\.com/", re.I)),
+    ("facebook", re.compile(r"^https?://(?:www\.|m\.|mbasic\.)?(?:facebook\.com|fb\.watch)/", re.I)),
+]
+
+
+def social_site(url):
+    for name, rx in SOCIAL:
+        if rx.match(url):
+            return name
+    return None
+
+
+def http_get(url, **kw):
+    headers = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
+    headers.update(kw.pop("headers", {}) or {})
+    return requests.get(url, headers=headers, timeout=25, **kw)
+
+
+def resolve_social(site, url):
+    """Find the real media URL for a post, or raise a JobError that says why not."""
+    if site == "tiktok":
+        r = http_get(url, allow_redirects=True)
+        if r.status_code != 200:
+            raise JobError("NOT_FOUND" if r.status_code in (404, 410) else "ERROR")
+        html = r.text[:3_000_000]
+        for pat in (r'"playAddr":"(https:[^"]+)"', r'"downloadAddr":"(https:[^"]+)"',
+                    r'"contentUrl":"(https:[^"]+)"'):
+            m2 = re.search(pat, html)
+            if m2:
+                u = m2.group(1).encode().decode("unicode_escape")
+                if u.startswith("http"):
+                    return u, "tiktok.mp4"
+        if "captcha" in html.lower() or "verify" in html.lower():
+            raise JobError("BLOCKED")
+        raise JobError("NOT_FOUND")
+    if site == "x":
+        m2 = re.search(r"/status(?:es)?/(\d+)", url)
+        if not m2:
+            raise JobError("UNSUPPORTED")
+        api = ("https://cdn.syndication.twimg.com/tweet-result?id=%s&lang=en&token=a" % m2.group(1))
+        r = http_get(api)
+        if r.status_code != 200:
+            raise JobError("NOT_FOUND" if r.status_code in (404, 410) else "LOGIN_REQUIRED")
+        try:
+            d = r.json()
+        except Exception:
+            raise JobError("LOGIN_REQUIRED")
+        best, best_rate = None, -1
+        for md in (d.get("mediaDetails") or []):
+            for v in ((md.get("video_info") or {}).get("variants") or []):
+                if v.get("content_type") == "video/mp4" and int(v.get("bitrate") or 0) > best_rate:
+                    best, best_rate = v.get("url"), int(v.get("bitrate") or 0)
+        if not best:
+            raise JobError("NO_MEDIA")
+        return best, "x.mp4"
+    if site in ("instagram", "facebook"):
+        r = http_get(url, allow_redirects=True)
+        html = r.text[:3_000_000] if r.status_code == 200 else ""
+        m2 = re.search(r'<meta[^>]+property="og:video(?::secure_url)?"[^>]+content="([^"]+)"', html, re.I)
+        if m2 and "login" not in r.url.lower():
+            return m2.group(1).replace("&amp;", "&"), site + ".mp4"
+        if r.status_code in (404, 410):
+            raise JobError("NOT_FOUND")
+        raise JobError("LOGIN_REQUIRED")
+    raise JobError("UNSUPPORTED")
+
 
 @app.post("/jobs")
 async def create_job(request: Request, authorization: str = Header(default=""),
@@ -417,21 +494,26 @@ async def create_job(request: Request, authorization: str = Header(default=""),
     data = await request.json()
     url = str(data.get("url", "")).strip()
     m = LINK.match(url)
-    if not m:
-        return fail(request, "BAD_LINK", 400)
+    site = None if m else social_site(url)
+    if not m and not site:
+        return fail(request, "UNSUPPORTED", 400)
     if not setup_done():
         return fail(request, "NOT_SET_UP", 409)
     job_id = uuid.uuid4().hex[:12]
     mode = str(data.get("mode", "device"))
     JOBS[job_id] = {"id": job_id, "state": "queued", "phase": "queued", "pct": 0,
                     "bytes": None, "title": None, "error": None, "url": url,
-                    "chan": m.group(1), "msg_id": int(m.group(2)),
+                    "site": site,
+                    "chan": m.group(1) if m else None,
+                    "msg_id": int(m.group(2)) if m else None,
                     "private": "/c/" in url, "mode": mode, "sent": 0,
                     "created": time.time()}
-    if mode == "saved":
+    if mode == "saved" and m:
         asyncio.create_task(run_job(job_id, m.group(1), int(m.group(2)), "/c/" in url))
         asyncio.create_task(start_watchdog(job_id, 25, "QUEUE_TIMEOUT"))
         return {"ok": True, "job_id": job_id}
+    if mode == "saved" and site:
+        return fail(request, "SAVED_TELEGRAM_ONLY", 400)
     # the default: hand the bytes straight to the browser, one transfer, no upload
     asyncio.create_task(start_watchdog(job_id, 30, "NO_START"))
     return {"ok": True, "job_id": job_id,
@@ -601,6 +683,69 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
         return fail(request, "NO_START", 409)
 
     await JOB_SLOTS.acquire()
+
+    if job.get("site"):
+        # a social link: resolve it to a real media URL, then stream that
+        try:
+            job.update(state="preparing", phase="prepare")
+            media_url, name = await asyncio.wait_for(
+                asyncio.to_thread(resolve_social, job["site"], job["url"]), timeout=45)
+            r = await asyncio.to_thread(http_get, media_url, stream=True,
+                                        headers={"Referer": job["url"]})
+            if r.status_code != 200:
+                r.close()
+                raise JobError("ERROR")
+        except asyncio.TimeoutError:
+            JOB_SLOTS.release()
+            job.update(state="failed", error="TIMEOUT")
+            return fail(request, "TIMEOUT", 504)
+        except JobError as e:
+            JOB_SLOTS.release()
+            job.update(state="failed", error=e.code)
+            return fail(request, e.code, 409)
+        except Exception as e:
+            JOB_SLOTS.release()
+            msg = (type(e).__name__ + ": " + str(e))[:200]
+            print("site %s failed: %s" % (job.get("site"), msg), flush=True)
+            job.update(state="failed", error="ERROR", message=msg)
+            return fail(request, "ERROR", 500)
+
+        size = int(r.headers.get("content-length") or 0) or None
+        job["bytes"] = size
+        job["title"] = name
+        hdrs = {"Content-Disposition": 'attachment; filename="%s"' % name.replace('"', '')}
+        if size:
+            hdrs["Content-Length"] = str(size)
+        ctype = r.headers.get("content-type") or "application/octet-stream"
+
+        async def gen_http():
+            sent = 0
+            it = r.iter_content(256 * 1024)
+            try:
+                job.update(state="streaming", phase="stream")
+                while True:
+                    chunk = await asyncio.to_thread(next, it, None)
+                    if not chunk:
+                        break
+                    sent += len(chunk)
+                    job["sent"] = sent
+                    if size:
+                        job["pct"] = min(99, int(sent * 100 / size))
+                    yield chunk
+                job.update(state="done", phase="done", pct=100)
+            except asyncio.CancelledError:
+                job.update(state="failed", error="CANCELLED")
+                raise
+            except Exception as e:
+                job.update(state="failed", error="ERROR", message=str(e)[:200])
+            finally:
+                try:
+                    await asyncio.to_thread(r.close)
+                except Exception:
+                    pass
+                JOB_SLOTS.release()
+
+        return StreamingResponse(gen_http(), media_type=ctype, headers=hdrs)
     try:
         job.update(state="preparing", phase="prepare")
         c = await client_for_job()
