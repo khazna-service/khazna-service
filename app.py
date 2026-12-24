@@ -213,6 +213,7 @@ ERROR_TEXT = {
     "BAD_TOKEN": "الخدمة مش عارفة النسخة دي من التطبيق.",
     "UNSUPPORTED": "اللينك ده مش من موقع بنعرفه. خزنة بتاخد لينك تيليجرام، أو تيك توك، أو إكس، أو إنستجرام، أو فيسبوك.",
     "LOGIN_REQUIRED": "الموقع ده مش بيسلم الفيديو من غير تسجيل دخول. محتاج تدخل بحسابك الأول.",
+    "RESOLVER_MISS": "الخدمة المجانية مردتش المرة دي، جرّب تاني بعد شوية.",
     "BLOCKED": "الموقع رفض الطلب من الخادم. جرّب تاني بعد شوية.",
     "SAVED_TELEGRAM_ONLY": "الحفظ في الرسائل المحفوظة لتيليجرام بس. المواقع التانية بتتحفظ على الجهاز.",
     "QUEUE_TIMEOUT": "فيه تحميل تاني شغال دلوقتي، والوظيفة دي مستنتش. جرّب تاني بعد شوية.",
@@ -514,7 +515,22 @@ def social_site(url):
 def http_get(url, **kw):
     headers = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
     headers.update(kw.pop("headers", {}) or {})
-    return requests.get(url, headers=headers, timeout=25, **kw)
+    kw.setdefault("timeout", 25)
+    return requests.get(url, headers=headers, **kw)
+
+
+LOGIN_MARKERS = (
+    "log in to continue", "log in to see", "loginform", "please log in",
+    "you must log in", "accounts/login", "sign in to continue",
+    "log into instagram", "log in to instagram",
+)
+
+
+def login_marker(text):
+    """True only when the page the site served is a sign-in page. Anything else
+    that went wrong is a miss, not a reason to tell Mo to sign in."""
+    low = (text or "")[:400000].lower()
+    return any(m in low for m in LOGIN_MARKERS)
 
 
 def usable_media_url(u):
@@ -533,34 +549,39 @@ def usable_media_url(u):
     return True
 
 
-def freeapi_resolve(url, site):
+def freeapi_resolve(url, site, attempts=2, gap=1.5):
     """A free public resolver reads the post for us and hands back a URL on its own
     CDN, which this host can fetch even when the platform refuses it directly.
     It only ever sees the public post URL - never a t.me link, never anything
-    from Mo's account."""
-    try:
-        fu = "https://freeapi.pro/api/alldl?url=" + requests.utils.quote(url, safe="")
-        fg = http_get(fu)
-        print("social %s freeapi -> %s %d bytes" % (
-            site, fg.status_code, len(fg.content or b"")), flush=True)
-        if fg.status_code == 200:
-            mi = (fg.json() or {}).get("mediaInfo") or {}
-            video = mi.get("videoUrl")
-            if isinstance(video, str) and video.startswith("http"):
-                if usable_media_url(video):
-                    print("social %s freeapi videoUrl %s" % (site, video[:80]), flush=True)
-                    return video, site + ".mp4"
-                # the post was found but the video URL it gave is broken: a
-                # thumbnail is not the video, so this counts as no answer
-                print("social %s freeapi handed back an unusable video url: %r" % (
-                    site, video[:70]), flush=True)
-                return None
-            thumb = mi.get("thumbnail")
-            if isinstance(thumb, str) and usable_media_url(thumb):
-                print("social %s freeapi thumbnail %s" % (site, thumb[:80]), flush=True)
-                return thumb, site + ".jpg"
-    except Exception as e:
-        print("social %s freeapi failed: %s" % (site, str(e)[:80]), flush=True)
+    from Mo's account. It misses now and then, and the same link answered fine
+    forty-five seconds later, so a miss gets one more try before it is believed."""
+    for attempt in range(1, max(1, attempts) + 1):
+        if attempt > 1:
+            time.sleep(gap)
+        try:
+            fu = "https://freeapi.pro/api/alldl?url=" + requests.utils.quote(url, safe="")
+            fg = http_get(fu, timeout=15)
+            print("social %s freeapi attempt %d -> %s %d bytes" % (
+                site, attempt, fg.status_code, len(fg.content or b"")), flush=True)
+            if fg.status_code == 200:
+                mi = (fg.json() or {}).get("mediaInfo") or {}
+                video = mi.get("videoUrl")
+                if isinstance(video, str) and video.startswith("http"):
+                    if usable_media_url(video):
+                        print("social %s freeapi videoUrl %s" % (site, video[:80]), flush=True)
+                        return video, site + ".mp4"
+                    # the post was found but the video URL it gave is broken: a
+                    # thumbnail is not the video, so this counts as no answer
+                    print("social %s freeapi handed back an unusable video url: %r" % (
+                        site, video[:70]), flush=True)
+                    continue
+                thumb = mi.get("thumbnail")
+                if isinstance(thumb, str) and usable_media_url(thumb):
+                    print("social %s freeapi thumbnail %s" % (site, thumb[:80]), flush=True)
+                    return thumb, site + ".jpg"
+        except Exception as e:
+            print("social %s freeapi attempt %d failed: %s" % (
+                site, attempt, str(e)[:80]), flush=True)
     return None
 
 
@@ -678,14 +699,17 @@ def resolve_social(site, url, job=None):
         kind = "p" if m2.group(1) == "p" else "reel"
         embed = "https://www.instagram.com/%s/%s/embed/captioned/" % (kind, m2.group(2))
         last = None
+        login_wall = False
         for ua in CRAWLER_UAS:
             isess = requests.Session()
             isess.headers.update({"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"})
-            got = isess.get(embed, timeout=25)
+            got = isess.get(embed, timeout=15)
             if job is not None:
                 job["_sess"] = isess
             last = got.status_code
             text = got.text.replace("\\/", "/").replace('\\"', '"')
+            if login_marker(text):
+                login_wall = True
             hit = None
             for key, name in (("video_url", "instagram.mp4"), ("display_url", "instagram.jpg")):
                 mm = re.search(r'"' + key + r'":"(https:[^"]+)"', text)
@@ -700,7 +724,10 @@ def resolve_social(site, url, job=None):
                 return hit[0], hit[1]
             if got.status_code in (404, 410):
                 raise JobError("NOT_FOUND")
-        raise JobError("LOGIN_REQUIRED")
+        # The post itself never said "log in". Instagram just did not hand this
+        # host the media, which is a miss, not a sign-in wall.
+        raise JobError("LOGIN_REQUIRED" if login_wall else "RESOLVER_MISS",
+                       "instagram: login_wall=%s last=%s" % (login_wall, last))
     if site == "facebook":
         enc = requests.utils.quote(url, safe="")
         fsess = requests.Session()
@@ -713,16 +740,18 @@ def resolve_social(site, url, job=None):
             got.status_code, len(got.content or b"")), flush=True)
         if got.status_code in (404, 410):
             raise JobError("NOT_FOUND")
-        if got.status_code != 200:
-            raise JobError("LOGIN_REQUIRED")
         text = got.text.replace("\\/", "/").replace('\\"', '"')
+        if got.status_code != 200:
+            raise JobError("LOGIN_REQUIRED" if login_marker(text) else "RESOLVER_MISS",
+                           "facebook plugin answered %s" % got.status_code)
         for mm in re.finditer(r'(https://[^"\s<>\\]+?\.mp4[^"\s<>\\]*)', text):
             u = htmlmod.unescape(mm.group(1))
             if "static.xx.fbcdn" in u:
                 continue
             print("social facebook media %s" % (u[:90],), flush=True)
             return u, "facebook.mp4"
-        raise JobError("LOGIN_REQUIRED")
+        raise JobError("LOGIN_REQUIRED" if login_marker(text) else "RESOLVER_MISS",
+                       "facebook: no media in the plugin page")
     raise JobError("UNSUPPORTED")
 
 
@@ -967,7 +996,7 @@ async def serve_job(job, request, free_slot):
         try:
             job.update(state="preparing", phase="prepare")
             media_url, name = await asyncio.wait_for(
-                asyncio.to_thread(resolve_social, job["site"], job["url"], job), timeout=45)
+                asyncio.to_thread(resolve_social, job["site"], job["url"], job), timeout=50)
             sess = job.get("_sess")
             def open_cdn():
                 hdrs = {"Referer": job["url"], "Accept": "*/*", "Range": "bytes=0-"}
