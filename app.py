@@ -577,55 +577,42 @@ def resolve_social(site, url, job=None):
     raise JobError("UNSUPPORTED")
 
 
-@app.get("/diag")
-async def diag(url: str = "", authorization: str = Header(default="")):
-    """Temporary: which free routes can actually reach a public post from here."""
+@app.post("/diag")
+async def diag(request: Request, authorization: str = Header(default="")):
+    """Temporary: probe free routes from this host."""
     auth(authorization, "")
-    out = {}
-    enc = requests.utils.quote(url, safe="")
-    code = ""
-    m = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
-    if m:
-        code = m.group(1)
-    targets = [
-        ("allorigins", "https://api.allorigins.win/raw?url=" + enc),
-        ("allorigins_get", "https://api.allorigins.win/get?url=" + enc),
-        ("codetabs", "https://api.codetabs.com/v1/proxy?quest=" + enc),
-        ("thingproxy", "https://thingproxy.freeboard.io/fetch/" + url),
-        ("corslol", "https://api.cors.lol/?url=" + enc),
-        ("jina", "https://r.jina.ai/" + url),
-        ("microlink", "https://api.microlink.io/?url=" + enc),
-    ]
-    if code:
-        targets += [
-            ("imginn", "https://imginn.com/p/%s/" % code),
-            ("picuki", "https://www.picuki.com/media/%s" % code),
-            ("dumpor", "https://dumpor.com/v/%s" % code),
-        ]
-    found = []
-    for name, u in targets:
+    body = await request.json()
+    out = []
+    for p in body.get("probes", []):
+        name = p.get("name", "?")
+        method = (p.get("method") or "GET").upper()
+        u = p.get("url", "")
         try:
-            r = requests.get(u, headers={"User-Agent": UA}, timeout=25)
+            if method == "GET":
+                r = requests.get(u, headers={"User-Agent": UA}, timeout=30)
+            else:
+                r = requests.post(u, json=p.get("data") or {}, headers={"User-Agent": UA,
+                                  "Content-Type": "application/json"}, timeout=30)
             txt = r.text.replace("\\/", "/").replace('\\"', '"')
-            media = re.findall(r'(https://[^"\s<>\\]+?(?:cdninstagram|fbcdn)[^"\s<>\\]*)', txt)
-            vids = re.findall(r'"(?:video_url|playable_url|contentUrl|og:video)":"(https:[^"]+)"', txt)
-            out[name] = {"status": r.status_code, "bytes": len(r.content),
-                         "media": media[:3], "video": vids[:1]}
-            found += media[:2] + vids[:1]
+            media = re.findall(r'(https://[^"\s<>\\]+?\.(?:mp4|jpg|jpeg|webp)[^"\s<>\\]*)', txt)
+            out.append({"name": name, "status": r.status_code, "bytes": len(r.content),
+                        "type": r.headers.get("content-type"), "media": media[:3],
+                        "head": txt[:400]})
         except Exception as e:
-            out[name] = {"error": type(e).__name__ + ": " + str(e)[:70]}
+            out.append({"name": name, "error": type(e).__name__ + ": " + str(e)[:90]})
     checks = []
-    for mu in found[:4]:
+    for mu in body.get("fetch", []):
         try:
-            rr = requests.get(mu, headers={"User-Agent": UA, "Range": "bytes=0-2048"}, timeout=25, stream=True)
+            rr = requests.get(mu, headers={"User-Agent": UA, "Range": "bytes=0-2048"},
+                              timeout=30, stream=True)
             head = next(rr.iter_content(2048), b"")
             checks.append({"url": mu[:70], "status": rr.status_code,
-                           "type": rr.headers.get("content-type"), "head": len(head)})
+                           "type": rr.headers.get("content-type"), "head": len(head),
+                           "len": rr.headers.get("content-range") or rr.headers.get("content-length")})
             rr.close()
         except Exception as e:
-            checks.append({"url": mu[:70], "error": type(e).__name__ + ": " + str(e)[:50]})
-    out["_media_from_host"] = checks
-    return out
+            checks.append({"url": mu[:70], "error": type(e).__name__ + ": " + str(e)[:60]})
+    return {"probes": out, "fetch": checks}
 
 
 @app.post("/jobs")
