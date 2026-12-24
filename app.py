@@ -190,8 +190,7 @@ ERROR_TEXT = {
     "NOT_SET_UP": "الحساب لسه مش متسجل على الخدمة.",
     "BUSY": "الوظيفة دي شغالة بالفعل.",
     "NO_MEDIA": "الرسالة دي مفيهاش ميديا، مجرد كلام.",
-    "PHOTO": "الرسالة دي فيها صورة، مش فيديو.",
-    "ID_LINK": "اللينك ده فيه رقم قناة مش اسمها. افتح الرسالة في تيليجرام وانسخ اللينك من هناك.",
+    "PHOTO": "الرسالة دي فيها صورة، مش فيديو.",    "ID_LINK": "اللينك ده فيه رقم قناة مش اسمها. افتح الرسالة في تيليجرام وانسخ اللينك من هناك.",
     "NOT_FOUND": "مش لاقي القناة دي. اتأكد من اللينك، ولو هو صح انسخه من تيليجرام تاني.",
     "PRIVATE": "الحساب مش عضو في القناة دي، أو القناة خاصة.",
     "FLOOD": "تيليجرام طالب نستنى شوية قبل ما نجرّب تاني.",
@@ -515,11 +514,25 @@ async def open_media(client, chan, msg_id, private, job):
         raise JobError("NO_MEDIA")
     doc = getattr(msg, "document", None) or getattr(msg, "video", None)
     photo = getattr(msg, "photo", None)
-    if doc is None and photo is not None:
-        raise JobError("PHOTO")
-    if doc is None:
+    if doc is None and photo is None:
         raise JobError("NO_MEDIA")
-    size = getattr(doc, "size", None)
+    if doc is None:
+        # a photo is a perfectly good thing to save: take the largest size
+        best = 0
+        for s in (getattr(photo, "sizes", None) or []):
+            n = getattr(s, "size", None)
+            if n:
+                best = max(best, n)
+            else:
+                for n2 in (getattr(s, "sizes", None) or []):
+                    if isinstance(n2, int):
+                        best = max(best, n2)
+        size = best or None
+        job["kind"] = "photo"
+    else:
+        size = getattr(doc, "size", None)
+        mime = (getattr(doc, "mime_type", "") or "")
+        job["kind"] = "photo" if mime.startswith("image/") else "video"
     job["bytes"] = size
     job["title"] = (getattr(msg, "message", "") or "").strip()[:80] or f"#{msg_id}"
     if size and size > MAX_BYTES:
@@ -533,7 +546,7 @@ def file_name(doc, job):
         if name:
             return name
     base = re.sub(r"[^\w\- \u0600-\u06FF]+", " ", job.get("title") or "khazna").strip()[:60] or "khazna"
-    return base + ".mp4"
+    return base + (".jpg" if job.get("kind") == "photo" else ".mp4")
 
 
 @app.get("/file/{job_id}")
@@ -578,6 +591,8 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
     if size:
         headers["Content-Length"] = str(size)
     ctype = getattr(doc, "mime_type", None) or "application/octet-stream"
+    if job.get("kind") == "photo":
+        ctype = "image/jpeg"
 
     async def gen():
         sent = 0
