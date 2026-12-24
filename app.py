@@ -1259,3 +1259,15 @@ document.getElementById("f3").addEventListener("submit", async e => {
 });
 </script>
 """)
+
+
+# ---------------------------------------------------------------- last word
+# A route that does not exist answers with a code as well: Starlette's English
+# {"detail": "Not Found"} is not something a caller should ever see.
+from starlette.exceptions import HTTPException as _StarletteHTTPException
+
+
+@app.exception_handler(_StarletteHTTPException)
+async def unmatched_route(request: Request, exc: _StarletteHTTPException):
+    code = "BAD_TOKEN" if exc.status_code in (401, 403) else "ERROR"
+    return fail(request, code, exc.status_code, "http %s %s" % (exc.status_code, exc.detail))
