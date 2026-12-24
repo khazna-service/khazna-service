@@ -719,7 +719,7 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
             return fail(request, "TIMEOUT", 504)
         except JobError as e:
             JOB_SLOTS.release()
-            job.update(state="failed", error=e.code)
+            job.update(state="failed", error=e.code, message=(getattr(e, "detail", "") or None))
             return fail(request, e.code, 409)
         except Exception as e:
             JOB_SLOTS.release()
