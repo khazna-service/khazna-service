@@ -783,7 +783,10 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
 
     name = file_name(doc, job)
     headers = {"Content-Disposition": 'attachment; filename="%s"' % name.replace('"', '')}
-    if size:
+    # Telegram's photo size hint is not always the exact byte count it sends,
+    # and a Content-Length a few bytes short truncates the file. Photos go out
+    # chunked instead; videos and documents keep the header.
+    if size and job.get("kind") != "photo":
         headers["Content-Length"] = str(size)
     ctype = getattr(doc, "mime_type", None) or "application/octet-stream"
     if job.get("kind") == "photo":
@@ -799,6 +802,7 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
                 if size:
                     job["pct"] = min(99, int(sent * 100 / size))
                 yield chunk
+            job["bytes"] = sent or job.get("bytes")
             job.update(state="done", phase="done", pct=100)
         except asyncio.CancelledError:
             job.update(state="failed", error="CANCELLED")
