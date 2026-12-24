@@ -449,7 +449,7 @@ def resolve_social(site, url):
                 len(got.content or b""), got.url[:100]), flush=True)
         except Exception as e:
             print("social %s fetch failed: %s" % (site, str(e)[:120]), flush=True)
-            raise JobError("ERROR")
+            raise JobError("BLOCKED", "%s: %s" % (type(e).__name__, str(e)[:120]))
     if site == "tiktok":
         r = got
         if r.status_code != 200:
