@@ -200,6 +200,8 @@ ERROR_TEXT = {
     "CANCELLED": "التحميل اتوقف.",
     "BAD_LINK": "ده مش لينك فيديو من تيليجرام.",
     "BAD_TOKEN": "الخدمة مش عارفة النسخة دي من التطبيق.",
+    "QUEUE_TIMEOUT": "فيه تحميل تاني شغال دلوقتي، والوظيفة دي مستنتش. جرّب تاني بعد شوية.",
+    "NO_START": "المتصفح مقالش إنه بدأ التحميل. اضغط تاني على لينك.",
     "ERROR": "حصلت مشكلة مش متوقعة.",
 }
 
@@ -428,8 +430,10 @@ async def create_job(request: Request, authorization: str = Header(default=""),
                     "created": time.time()}
     if mode == "saved":
         asyncio.create_task(run_job(job_id, m.group(1), int(m.group(2)), "/c/" in url))
+        asyncio.create_task(start_watchdog(job_id, 25, "QUEUE_TIMEOUT"))
         return {"ok": True, "job_id": job_id}
     # the default: hand the bytes straight to the browser, one transfer, no upload
+    asyncio.create_task(start_watchdog(job_id, 30, "NO_START"))
     return {"ok": True, "job_id": job_id,
             "download_url": f"/file/{job_id}?k={CLIENT_KEY}"}
 
@@ -543,6 +547,8 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
         return fail(request, "NO_JOB", 404)
     if job["state"] in ("streaming", "done"):
         return fail(request, "BUSY", 409)
+    if job["state"] == "failed" and job.get("error") == "NO_START":
+        return fail(request, "NO_START", 409)
 
     await JOB_SLOTS.acquire()
     try:
@@ -551,7 +557,7 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
         # Telegram can hold a lookup for a long time when it is throttling us.
         # A slot must never be lost to a call that never returns.
         msg, doc, size = await asyncio.wait_for(
-            open_media(c, job["chan"], job["msg_id"], job["private"], job), timeout=90)
+            open_media(c, job["chan"], job["msg_id"], job["private"], job), timeout=30)
     except asyncio.TimeoutError:
         JOB_SLOTS.release()
         job.update(state="failed", error="TIMEOUT")
@@ -612,6 +618,16 @@ async def client_for_job():
     return CLIENT
 
 
+async def start_watchdog(job_id, seconds, code):
+    """A job that is accepted must start within a few seconds or say why not.
+    Nothing is allowed to sit at queued forever."""
+    await asyncio.sleep(seconds)
+    job = JOBS.get(job_id)
+    if job and job.get("state") in ("queued", "waiting"):
+        print("job %s never started in %ss -> %s" % (job_id, seconds, code), flush=True)
+        job.update(state="failed", error=code)
+
+
 async def run_job(job_id, chan, msg_id, private):
     job = JOBS[job_id]
     deadline = time.time() + JOB_TIMEOUT
@@ -632,6 +648,8 @@ async def run_job(job_id, chan, msg_id, private):
     wd = asyncio.create_task(watchdog())
     try:
         async with JOB_SLOTS:
+            if job.get("state") == "failed":
+                return          # it already told him it never started
             job["state"] = "downloading"
             job["phase"] = "download"
             client = await client_for_job()
