@@ -903,7 +903,26 @@ async def prepare_direct(job_id):
     if usable_media_url(media_url):
         job["direct_url"] = media_url
         job["direct_name"] = name
-        print("direct %s: %s" % (job_id, media_url[:90]), flush=True)
+        # The job is not "queued" any more: the file has a home the page can take
+        # it from. Leaving it queued let the NO_START watchdog fail a job that was
+        # actually ready, which is what broke Instagram for a few minutes.
+        size = None
+        try:
+            probe = await asyncio.to_thread(
+                lambda: requests.get(media_url, headers={"Range": "bytes=0-0",
+                                                         "User-Agent": UA},
+                                     timeout=15, stream=True))
+            cr = probe.headers.get("content-range") or ""
+            if "/" in cr:
+                size = int(cr.rsplit("/", 1)[1]) or None
+            if size is None:
+                size = int(probe.headers.get("content-length") or 0) or None
+            probe.close()
+        except Exception:
+            size = None
+        job.update(state="done", phase="done", pct=100, bytes=size or job.get("bytes"),
+                   title=name)
+        print("direct %s: %s (%s bytes)" % (job_id, media_url[:80], size), flush=True)
 
 
 @app.get("/jobs/{job_id}")
@@ -1070,7 +1089,8 @@ async def download_file(job_id: str, request: Request, k: str = "", t: str = "",
         auth(authorization, client or k)
     if not job:
         return fail(request, "NO_JOB", 404)
-    if job["state"] in ("streaming", "done"):
+    if job.get("proxied") or (job["state"] in ("streaming", "done")
+                              and not job.get("direct_url")):
         return fail(request, "BUSY", 409)
     if job["state"] == "failed" and job.get("error") == "NO_START":
         return fail(request, "NO_START", 409)
@@ -1089,6 +1109,7 @@ async def download_file(job_id: str, request: Request, k: str = "", t: str = "",
             held["on"] = False
             JOB_SLOTS.release()
 
+    job["proxied"] = True
     try:
         return await serve_job(job, request, free_slot)
     except BaseException:
@@ -1250,7 +1271,7 @@ async def start_watchdog(job_id, seconds, code):
     Nothing is allowed to sit at queued forever."""
     await asyncio.sleep(seconds)
     job = JOBS.get(job_id)
-    if job and job.get("state") in ("queued", "waiting"):
+    if job and job.get("state") in ("queued", "waiting") and not job.get("direct_url"):
         print("job %s never started in %ss -> %s" % (job_id, seconds, code), flush=True)
         job.update(state="failed", error=code)
 
