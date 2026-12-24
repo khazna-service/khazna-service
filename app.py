@@ -560,7 +560,7 @@ def freeapi_resolve(url, site, attempts=2, gap=1.5):
             time.sleep(gap)
         try:
             fu = "https://freeapi.pro/api/alldl?url=" + requests.utils.quote(url, safe="")
-            fg = http_get(fu, timeout=15)
+            fg = http_get(fu, timeout=10)
             print("social %s freeapi attempt %d -> %s %d bytes" % (
                 site, attempt, fg.status_code, len(fg.content or b"")), flush=True)
             if fg.status_code == 200:
@@ -582,6 +582,70 @@ def freeapi_resolve(url, site, attempts=2, gap=1.5):
         except Exception as e:
             print("social %s freeapi attempt %d failed: %s" % (
                 site, attempt, str(e)[:80]), flush=True)
+    return None
+
+
+COBALT = "https://co.otomir23.me"
+
+
+def cobalt_resolve(url, site):
+    """A public cobalt instance answers with a plain CDN url for the same post.
+    It is a different service on a different address, so it covers the day the
+    first resolver is down, throttling us, or hands back a broken link."""
+    try:
+        r = requests.post(COBALT + "/", json={"url": url},
+                          headers={"Accept": "application/json",
+                                   "Content-Type": "application/json",
+                                   "User-Agent": UA}, timeout=15)
+        if r.status_code != 200:
+            print("social %s cobalt -> %s" % (site, r.status_code), flush=True)
+            return None
+        d = r.json() or {}
+        st = d.get("status")
+        u = d.get("url")
+        if st in ("redirect", "tunnel") and usable_media_url(u):
+            print("social %s cobalt %s %s" % (site, st, u[:80]), flush=True)
+            low = u.lower()
+            ext = ".jpg" if (".jpg" in low or ".jpeg" in low or "image" in low) else ".mp4"
+            return u, site + ext
+        print("social %s cobalt said %r" % (site, str(st)[:40]), flush=True)
+    except Exception as e:
+        print("social %s cobalt failed: %s" % (site, str(e)[:80]), flush=True)
+    return None
+
+
+def tikwm_resolve(url):
+    """tikwm reads TikTok posts and hands back a real file url."""
+    try:
+        r = http_get("https://www.tikwm.com/api/", params={"url": url, "hd": 1}, timeout=15)
+        d = r.json() or {}
+        data = d.get("data") or {}
+        for key in ("hdplay", "play", "wmplay"):
+            u = data.get(key)
+            if isinstance(u, str) and u.startswith("/"):
+                u = "https://www.tikwm.com" + u
+            if usable_media_url(u):
+                print("social tiktok tikwm %s" % (u[:80],), flush=True)
+                return u, "tiktok.mp4"
+        print("social tiktok tikwm said %r" % (str(d.get("msg"))[:40],), flush=True)
+    except Exception as e:
+        print("social tiktok tikwm failed: %s" % (str(e)[:80]), flush=True)
+    return None
+
+
+def resolver_chain(url, site):
+    """Every free resolver we have, in order. The first real media url wins, and
+    only when all of them fail is the post called a miss."""
+    hit = freeapi_resolve(url, site, attempts=2, gap=1.2)
+    if hit:
+        return hit
+    hit = cobalt_resolve(url, site)
+    if hit:
+        return hit
+    if site == "tiktok":
+        hit = tikwm_resolve(url)
+        if hit:
+            return hit
     return None
 
 
@@ -645,7 +709,7 @@ def resolve_social(site, url, job=None):
                 print("social tiktok: no playAddr in %d bytes" % (len(body),), flush=True)
         # One video in five came back NOT_FOUND while it was alive and public, so a
         # second method gets a turn before the link is called gone.
-        second = freeapi_resolve(url, "tiktok")
+        second = resolver_chain(url, "tiktok")
         if second:
             return second
         if got is not None and got.status_code not in (200, 404, 410):
@@ -689,7 +753,7 @@ def resolve_social(site, url, job=None):
             raise JobError("NO_MEDIA")
         raise JobError("NO_MEDIA")
     if site in ("instagram", "facebook"):
-        hit = freeapi_resolve(url, site)
+        hit = resolver_chain(url, site)
         if hit:
             return hit
     if site == "instagram":
@@ -1006,7 +1070,7 @@ async def serve_job(job, request, free_slot):
         try:
             job.update(state="preparing", phase="prepare")
             media_url, name = await asyncio.wait_for(
-                asyncio.to_thread(resolve_social, job["site"], job["url"], job), timeout=50)
+                asyncio.to_thread(resolve_social, job["site"], job["url"], job), timeout=75)
             sess = job.get("_sess")
             def open_cdn():
                 hdrs = {"Referer": job["url"], "Accept": "*/*", "Range": "bytes=0-"}
