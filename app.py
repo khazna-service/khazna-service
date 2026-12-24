@@ -790,6 +790,8 @@ async def download_file(job_id: str, request: Request, k: str = "", authorizatio
             if r.status_code not in (200, 206):
                 code = r.status_code
                 r.close()
+                if code in (401, 403):
+                    raise JobError("BLOCKED", "media fetch answered %s" % code)
                 raise JobError("ERROR", "media fetch answered %s" % code)
         except asyncio.TimeoutError:
             JOB_SLOTS.release()
